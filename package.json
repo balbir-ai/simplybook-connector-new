@@ -1,0 +1,23 @@
+{
+  "name": "mh-consultation-booking",
+  "version": "1.0.0",
+  "description": "Express backend for SimplyBook.me integration on Vercel",
+  "main": "api/index.js",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node api/index.js"
+  },
+  "dependencies": {
+    "@shopify/shopify-api": "^15.2.0",
+    "@shopify/shopify-app-express": "^8.0.10",
+    "@shopify/shopify-app-session-storage-memory": "^8.0.8",
+    "axios": "^1.6.0",
+    "body-parser": "^1.20.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "express": "^5.3.0",
+    "stripe": "^23.4.0"
+  }
+}
