@@ -1,146 +1,113 @@
-# MH Consultation Booking
+# SimplyBook Connector — Multi-Store Shopify App
 
-A lightweight Node.js/Express backend for handling appointment booking flows with SimplyBook.me and Mollie payments. It exposes a set of REST endpoints that your frontend can call to fetch services, performers, availability, intake forms, and submit bookings.
+A multi-store Node.js/Express backend on Vercel connecting multiple Shopify stores to **SimplyBook.me**, **Stripe**, and **PayPal**.
 
-## Overview
+Each installed Shopify store manages its own SimplyBook.me credentials, Stripe/PayPal keys, currency, and booking redirect URLs through the built-in **Shopify App Settings UI**, persisted in PostgreSQL with AES-256-GCM secret encryption.
 
-This project is designed to sit between your frontend and SimplyBook.me. It provides:
+---
 
-- Booking submission with payment initiation
-- Service and location lookup
-- Performer and availability queries
-- Intake form field lookup
-- Promo code validation
-- Mollie webhook handling for booking confirmation
+## Configuration Split: Vercel Env vs. Shopify App Settings
+
+### 1. Vercel Environment Variables (Global / App Infrastructure)
+Set these **once** in your Vercel project (**Project Settings → Environment Variables**):
+
+| Variable | Required | Purpose |
+| :--- | :--- | :--- |
+| `HOST` | **Yes** | Your Vercel production URL (e.g. `https://your-app.vercel.app`). Used for Shopify OAuth, App Proxy, and webhook/capture URLs. |
+| `SHOPIFY_API_KEY` | **Yes** | Shopify App Client ID from Shopify Partners / Dev Dashboard. |
+| `SHOPIFY_API_SECRET` | **Yes** | Shopify App Client Secret (OAuth, App Proxy HMAC verification, admin session signing). |
+| `SHOPIFY_APP_SCOPES` | Optional | Comma-separated OAuth scopes (defaults to `write_app_proxy`). |
+| `DATABASE_URL` | **Yes** | PostgreSQL connection string (Neon, Supabase, or Vercel Postgres). Tables are auto-created on first request (see `sql/schema.sql`). |
+| `SETTINGS_ENCRYPTION_KEY` | **Yes** | 32-byte secret (64 hex chars recommended) for AES-256-GCM encryption of per-store API keys in PostgreSQL. Generate with: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
+| `DATABASE_SSL` | Optional | Override SSL auto-detection (`true` or `false`). |
+| `PORT` | Local only | Local dev port (defaults to `3000`; not needed on Vercel). |
+
+### 2. Shopify App Settings UI (Per-Store — Saved in PostgreSQL)
+After installing the app on any Shopify store (`https://<HOST>/api/auth?shop=<store>.myshopify.com` or opening it from **Shopify Admin → Apps**), each store configures its own isolated settings:
+
+- **Store & Redirects**:
+  - Booking Success URL (defaults to `https://<shop>/pages/booking-success`)
+  - Booking Cancel URL (defaults to `https://<shop>/pages/booking-cancel`)
+  - Checkout Currency (3-letter ISO 4217 code, e.g. `EUR`, `USD`, `GBP`)
+  - SimplyBook Country Field Hash (optional; defaults to `af52b1079ef44e95cda69a8e74506899`)
+- **SimplyBook.me** *(secrets encrypted at rest)*:
+  - Company Login
+  - API Key
+  - API Secret
+  - Includes a **Test Saved SimplyBook Connection** button
+- **Stripe** *(per-store, secrets encrypted at rest)*:
+  - Stripe Secret Key (`sk_test_...` / `sk_live_...`)
+  - Stripe Webhook Secret (`whsec_...`)
+  - Store Webhook Endpoint: `https://<HOST>/api/webhook/stripe/<store>.myshopify.com` (`checkout.session.completed`)
+- **PayPal** *(per-store, secret encrypted at rest)*:
+  - PayPal Mode (`sandbox` or `live`)
+  - PayPal Client ID
+  - PayPal Client Secret
+  - PayPal Webhook ID
+  - Store Webhook Endpoint: `https://<HOST>/api/webhook/paypal/<store>.myshopify.com` (`PAYMENT.CAPTURE.COMPLETED`)
+
+---
 
 ## Project Structure
 
-- [api/index.js](api/index.js) — Express app entry point
-- [api/simplybook-rpc.router.js](api/simplybook-rpc.router.js) — booking and SimplyBook API routes
-- [package.json](package.json) — scripts and dependencies
-- [vercel.json](vercel.json) — Vercel deployment config
+- `api/index.js` — Express app entry point (Vercel serverless handler)
+- `api/shopify.js` — Multi-store Shopify OAuth, PostgreSQL session storage, App Proxy HMAC verification, and signed Admin UI session middleware
+- `api/db.js` — PostgreSQL pool, automatic schema migration, encrypted per-store settings CRUD, and persistent payment idempotency
+- `api/crypto.js` — AES-256-GCM secret encryption/masking and HMAC token signing
+- `api/settings.router.js` — Built-in Shopify App Settings UI and authenticated Admin API
+- `api/simplybook-rpc.router.js` — Store-scoped SimplyBook RPC, booking, and webhook endpoints
+- `api/payments.js` — Per-store Stripe Checkout & PayPal Orders/Capture/Webhook clients
+- `sql/schema.sql` — Reference PostgreSQL schema (`shopify_sessions`, `store_settings`, `processed_payments`)
+- `shopify.app.toml` — Shopify app configuration (App Proxy `/apps/booking`, OAuth redirect, `app/uninstalled` webhook)
+- `vercel.json` — Vercel deployment configuration
 
-## Requirements
+---
 
-- Node.js 24.x
-- npm
-- Access to SimplyBook.me API credentials
-- A Mollie API key for payment processing
+## Deployment & Multi-Store Setup
 
-## Quick Start
+1. **Provision PostgreSQL** (Neon, Supabase, or Vercel Postgres) and copy your `DATABASE_URL`.
+2. **Deploy to Vercel** and set the Global Vercel Environment Variables listed above.
+3. **Update `shopify.app.toml`** with your `client_id` and Vercel `application_url` / `redirect_urls` / `app_proxy.url`, then push app config (`shopify app deploy`) or configure the URLs in Shopify Partners Dashboard.
+4. **Install on each store**:
+   - Visit `https://<HOST>/api/auth?shop=<store-1>.myshopify.com` (or open from Shopify Admin → Apps).
+   - Enter that store's SimplyBook, Stripe, PayPal, currency, and redirect URLs and click **Save Store Settings**.
+   - Copy the store-specific Stripe/PayPal webhook URLs shown in the Settings UI into that store's Stripe/PayPal dashboards.
+   - Repeat for `<store-2>.myshopify.com`, etc.
 
-1. Install dependencies
-
-```bash
-npm install
-```
-
-2. Create a local environment file
-
-Create a file named `.env` in the project root with the following variables:
-
-```env
-PORT=3000
-SIMPLYBOOK_COMPANY_LOGIN=your_company_login
-SIMPLYBOOK_API_KEY=your_api_key
-SIMPLYBOOK_API_SECRET=your_api_secret
-MOLLIE_API_KEY=your_mollie_api_key
-```
-
-3. Start the server locally
-
-```bash
-npm start
-```
-
-The app will run at:
-
-```text
-http://localhost:3000
-```
-
-You can test the health endpoint at:
-
-```text
-http://localhost:3000/
-```
+---
 
 ## API Endpoints
 
-### Booking and Payment
+### Storefront (via Shopify App Proxy — Recommended)
+All requests to `https://<shop>/apps/booking/*` are automatically signed by Shopify and routed to `/proxy/*` with verified store isolation:
 
-- `POST /api/book` — Submit a booking and create a Mollie payment
+- `GET /apps/booking/payment-methods-check` — Configured Stripe/PayPal status & currency for this store
+- `GET /apps/booking/services` — Services & merged location data
+- `GET /apps/booking/performers?serviceId=...` — Performers for a service
+- `GET /apps/booking/first-working-day?unitId=...` — First available working day
+- `GET /apps/booking/calendar?year=...&month=...&unitId=...` — Work calendar
+- `GET /apps/booking/slots?date=...&eventId=...&unitId=...` — Available time slots
+- `GET /apps/booking/intake-forms?serviceId=...` — Intake form fields
+- `GET /apps/booking/validate-promo?code=...` — Promo code validation
+- `POST /apps/booking/book` — Create SimplyBook booking and Stripe/PayPal checkout session
 
-### Service Discovery
+### Payment Webhooks & Callbacks (Store-Scoped)
+- `POST /api/webhook/stripe/:shop` — Stripe Checkout webhook (`checkout.session.completed`)
+- `POST /api/webhook/paypal/:shop` — PayPal webhook (`PAYMENT.CAPTURE.COMPLETED`)
+- `GET|POST /api/paypal/capture?shop=<shop>&token=<orderId>` — PayPal return capture & redirect
 
-- `GET /api/services` — Retrieve services and merged location data
-- `GET /api/performers` — Retrieve performers for a service
-- `GET /api/first-working-day` — Get the first available working day
-- `GET /api/calendar` — Retrieve a work calendar for a unit
-- `GET /api/slots` — Get available time slots
-- `GET /api/intake-forms` — Get intake form fields for a service
-- `GET /api/validate-promo` — Validate a promo code
+### Admin Settings & Health
+- `GET /` or `GET /app/settings` — Shopify App Settings UI (or Install page / JSON health check for non-HTML probes)
+- `GET /health` — JSON health & readiness status
+- `GET|POST /api/admin/settings` — Authenticated per-store settings API
+- `POST /api/admin/settings/test-simplybook` — Verifies the store's saved SimplyBook credentials
 
-### Webhook
+---
 
-- `POST /api/webhook/mollie` — Mollie webhook endpoint for payment confirmation
-
-## Example Requests
-
-### Health check
-
-```bash
-curl http://localhost:3000/
-```
-
-### Fetch services
-
-```bash
-curl http://localhost:3000/api/services
-```
-
-### Create a booking
+## Local Development
 
 ```bash
-curl -X POST http://localhost:3000/api/book \
-  -H "Content-Type: application/json" \
-  -d '{
-    "eventId": "1",
-    "unitId": "2",
-    "date": "2026-07-10",
-    "time": "10:00",
-    "serviceTitle": "Consultation",
-    "servicePrice": "49.00",
-    "clientData": {
-      "name": "Jane Doe",
-      "email": "jane@example.com"
-    },
-    "additionalFields": {}
-  }'
+cp .env.example .env
+npm install
+npm start
 ```
-
-## Deployment on Vercel
-
-This project is already configured for Vercel via [vercel.json](vercel.json).
-
-1. Push the project to GitHub
-2. Import it into Vercel
-3. Add the same environment variables in the Vercel dashboard
-4. Deploy
-
-> Make sure your production URL is reachable by Mollie and that webhook URLs are configured correctly.
-
-## Notes
-
-- The booking flow currently uses a hardcoded production base URL for webhook generation and redirect handling. If you change environments, update the relevant values in [api/simplybook-rpc.router.js](api/simplybook-rpc.router.js).
-- The webhook logic is designed to be idempotent and avoid duplicate booking confirmations.
-- Keep your SimplyBook and Mollie credentials private and never commit them to source control.
-
-## Troubleshooting
-
-- If the server fails to start, confirm that all required environment variables are present.
-- If bookings fail, verify your SimplyBook credentials and that the selected event/unit/date/time are valid.
-- If Mollie payments do not complete, check your webhook URL and payment configuration in the Mollie dashboard.
-
-## Note
-You need to call the actual simplebook production API for deployment

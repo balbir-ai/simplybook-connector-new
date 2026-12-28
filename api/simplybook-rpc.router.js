@@ -2,83 +2,112 @@ const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
 const {
+    DEFAULT_COUNTRY_FIELD_HASH,
+    normalizeShop,
+    getStoreSettings,
+    hasProcessedPayment,
+    markPaymentProcessed
+} = require('./db');
+const { PUBLIC_BASE_URL } = require('./shopify');
+const {
     createStripeCheckoutSession,
     constructStripeWebhookEvent,
     createPayPalOrder,
     capturePayPalOrder,
-    verifyPayPalWebhook
+    verifyPayPalWebhook,
+    getPaymentProvidersStatus
 } = require('./payments');
 
 const router = express.Router();
-
 const SIMPLYBOOK_URL = 'https://user-api.simplybook.me';
-const COMPANY_LOGIN = process.env.SIMPLYBOOK_COMPANY_LOGIN;
-const API_KEY = process.env.SIMPLYBOOK_API_KEY;
-const SECRET_KEY = process.env.SIMPLYBOOK_API_SECRET;
 
-const BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://mh-consultation-booking-olive.vercel.app').replace(/\/$/, '');
-const BOOKING_SUCCESS_URL = process.env.BOOKING_SUCCESS_URL || 'https://maharishi-ayurveda-de.myshopify.com/pages/booking-success';
-const BOOKING_CANCEL_URL = process.env.BOOKING_CANCEL_URL || 'https://maharishi-ayurveda-de.myshopify.com/pages/booking-cancel';
+function appendQueryParam(urlStr, key, value, encodeValue = true) {
+    const sep = urlStr.includes('?') ? '&' : '?';
+    const rendered = encodeValue ? encodeURIComponent(value) : value;
+    return `${urlStr}${sep}${encodeURIComponent(key)}=${rendered}`;
+}
 
-const processedPayments = new Set();
+function extractRequestShop(req) {
+    const candidate =
+        req.shop ||
+        req.params?.shop ||
+        req.query?.shop ||
+        req.headers?.['x-shopify-shop-domain'] ||
+        req.body?.shop;
+    if (!candidate) return null;
+    return normalizeShop(String(candidate));
+}
 
-router.get('/payment-methods-check', (req, res) => {
-    const stripeKey = process.env.STRIPE_SECRET_KEY || '';
-    const paypalId = process.env.PAYPAL_CLIENT_ID || '';
-    const paypalSecret = process.env.PAYPAL_CLIENT_SECRET || '';
+async function resolveStoreContext(req, { fallbackShop = null } = {}) {
+    const shop = extractRequestShop(req) || (fallbackShop ? normalizeShop(fallbackShop) : null);
 
-    return res.json({
-        success: true,
-        providers: {
-            stripe: {
-                configured: Boolean(stripeKey),
-                mode: stripeKey.startsWith('sk_live_') ? 'live' : 'test'
-            },
-            paypal: {
-                configured: Boolean(paypalId && paypalSecret),
-                mode: process.env.PAYPAL_MODE === 'live' ? 'live' : 'sandbox'
-            }
-        }
-    });
-});
+    if (shop) {
+        const storeConfig = await getStoreSettings(shop);
+        return { shop, storeConfig };
+    }
+
+    const hasLegacyEnv = Boolean(
+        process.env.ALLOW_ENV_STORE_FALLBACK === 'true' ||
+        process.env.SIMPLYBOOK_COMPANY_LOGIN ||
+        process.env.STRIPE_SECRET_KEY ||
+        process.env.PAYPAL_CLIENT_ID
+    );
+
+    if (hasLegacyEnv) {
+        const storeConfig = await getStoreSettings(null, { allowEnvFallback: true });
+        return { shop: null, storeConfig };
+    }
+
+    const err = new Error('Missing Shopify store domain (shop). Access via Shopify App Proxy (/apps/booking/*) or pass ?shop=your-store.myshopify.com.');
+    err.statusCode = 400;
+    throw err;
+}
 
 const throwIfRpcError = (data, label) =>
     data.error
         ? (() => { throw new Error(`${label}: ${data.error.message}`); })()
         : data.result;
 
-async function callSimplyBook(method, params = [], optional = false) {
+async function callSimplyBook(storeConfig, method, params = [], optional = false) {
+    const companyLogin = storeConfig?.simplybookCompanyLogin;
+    const apiKey = storeConfig?.simplybookApiKey;
+
+    if (!companyLogin || !apiKey) {
+        const err = new Error('SimplyBook.me credentials are not configured for this store. Open Shopify App Settings to configure them.');
+        err.statusCode = 503;
+        throw err;
+    }
+
     try {
         const loginResponse = await axios.post(`${SIMPLYBOOK_URL}/login`, {
             jsonrpc: '2.0',
             method: 'getToken',
-            params: [COMPANY_LOGIN, API_KEY],
+            params: [companyLogin, apiKey],
             id: 1
-        });
+        }, { timeout: 10000 });
 
         const token = throwIfRpcError(loginResponse.data, 'Login Error');
 
         const response = await axios.post(SIMPLYBOOK_URL, {
             jsonrpc: '2.0',
-            method: method,
-            params: params,
-            id: new Date().getTime()
+            method,
+            params,
+            id: Date.now()
         }, {
             headers: {
-                'X-Company-Login': COMPANY_LOGIN,
+                'X-Company-Login': companyLogin,
                 'X-Token': token
-            }
+            },
+            timeout: 15000
         });
 
         return throwIfRpcError(response.data, `API Error [${method}]`);
     } catch (error) {
         const logFn = optional ? console.warn : console.error;
-        logFn(`SimplyBook Call Failed: ${error.message}`);
+        logFn(`[SimplyBook:${storeConfig?.shop || 'default'}] Call Failed (${method}): ${error.message}`);
         throw error;
     }
 }
-
-const countryHash = 'af52b1079ef44e95cda69a8e74506899';
 
 const parseAdditionalFields = (raw) =>
     typeof raw === 'string'
@@ -88,36 +117,48 @@ const parseAdditionalFields = (raw) =>
         })()
         : (raw ?? {});
 
-const resolveCountryField = (fields) => {
+const resolveCountryField = (fields, countryFieldHash) => {
+    const hash = countryFieldHash || DEFAULT_COUNTRY_FIELD_HASH;
     const { '76': legacyCountry, ...restFields } = fields;
     return {
         ...restFields,
-        [countryHash]: fields[countryHash] ?? legacyCountry ?? 'Others'
+        [hash]: fields[hash] ?? legacyCountry ?? 'Others'
     };
 };
 
-async function confirmSimplyBookBooking(metadata, paymentKey) {
+async function confirmSimplyBookBooking(storeConfig, metadata, paymentKey, provider) {
     const { booking_id, booking_hash, client_email } = metadata || {};
     if (!booking_id || !booking_hash) {
         throw new Error('Missing booking_id or booking_hash in payment metadata');
     }
 
-    if (paymentKey && processedPayments.has(paymentKey)) {
-        console.log(`[Payment] ${paymentKey} already processed — skipping duplicate.`);
+    const shopLabel = storeConfig?.shop || 'default';
+    const scopedPaymentKey = paymentKey ? `${shopLabel}:${paymentKey}` : null;
+
+    if (scopedPaymentKey && (await hasProcessedPayment(scopedPaymentKey))) {
+        console.log(`[Payment:${shopLabel}] ${scopedPaymentKey} already processed — skipping duplicate.`);
         return false;
     }
 
-    console.log(`[Payment] Confirming booking ${booking_id} (client: ${client_email || 'unknown'})`);
+    if (!storeConfig?.simplybookApiSecret) {
+        throw new Error('SimplyBook API Secret is not configured for this store');
+    }
+
+    console.log(`[Payment:${shopLabel}] Confirming booking ${booking_id} (client: ${client_email || 'unknown'})`);
     const sign = crypto
         .createHash('md5')
-        .update(String(booking_id) + String(booking_hash) + String(SECRET_KEY || ''))
+        .update(String(booking_id) + String(booking_hash) + String(storeConfig.simplybookApiSecret))
         .digest('hex');
 
-    await callSimplyBook('confirmBooking', [booking_id, sign]);
-    if (paymentKey) {
-        processedPayments.add(paymentKey);
+    await callSimplyBook(storeConfig, 'confirmBooking', [booking_id, sign]);
+    if (scopedPaymentKey) {
+        await markPaymentProcessed(scopedPaymentKey, {
+            shop: shopLabel,
+            bookingId: String(booking_id),
+            provider: provider || ''
+        });
     }
-    console.log(`[Payment] Booking ${booking_id} confirmed.`);
+    console.log(`[Payment:${shopLabel}] Booking ${booking_id} confirmed.`);
     return true;
 }
 
@@ -131,8 +172,24 @@ function parsePayPalCustomId(customId) {
     }
 }
 
+router.get('/payment-methods-check', async (req, res) => {
+    try {
+        const { shop, storeConfig } = await resolveStoreContext(req);
+        return res.json({
+            success: true,
+            shop,
+            currency: storeConfig.currency,
+            providers: getPaymentProvidersStatus(storeConfig)
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+});
+
 router.post('/book', async (req, res) => {
     try {
+        const { shop, storeConfig } = await resolveStoreContext(req);
+
         let {
             eventId,
             serviceTitle,
@@ -162,9 +219,12 @@ router.post('/book', async (req, res) => {
             });
         }
 
-        additionalFields = resolveCountryField(parseAdditionalFields(additionalFields));
+        additionalFields = resolveCountryField(
+            parseAdditionalFields(additionalFields),
+            storeConfig.simplybookCountryFieldHash
+        );
 
-        const bookingResult = await callSimplyBook('book', [
+        const bookingResult = await callSimplyBook(storeConfig, 'book', [
             eventId,
             unitId,
             date,
@@ -184,8 +244,23 @@ router.post('/book', async (req, res) => {
         }
         const paymentAmount = parsedPrice.toFixed(2);
 
+        const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
+        const successBaseUrl = storeConfig.bookingSuccessUrl;
+        const cancelUrl = storeConfig.bookingCancelUrl;
+
+        if (!successBaseUrl || !cancelUrl) {
+            return res.status(503).json({
+                success: false,
+                error: 'Booking Success URL and Cancel URL are not configured for this store.'
+            });
+        }
+
+        const paypalReturnUrl = shop
+            ? `${baseUrl}/api/paypal/capture?shop=${encodeURIComponent(shop)}`
+            : `${baseUrl}/api/paypal/capture`;
+
         const payment = provider === 'paypal'
-            ? await createPayPalOrder({
+            ? await createPayPalOrder(storeConfig, {
                 amountValue: paymentAmount,
                 title: displayTitle,
                 bookingRef,
@@ -193,10 +268,11 @@ router.post('/book', async (req, res) => {
                 clientEmail: clientData?.email,
                 bookingId: bookingResult.id,
                 bookingHash: bookingResult.hash,
-                returnUrl: `${BASE_URL}/api/paypal/capture`,
-                cancelUrl: BOOKING_CANCEL_URL
+                shop,
+                returnUrl: paypalReturnUrl,
+                cancelUrl
             })
-            : await createStripeCheckoutSession({
+            : await createStripeCheckoutSession(storeConfig, {
                 amountValue: paymentAmount,
                 title: displayTitle,
                 bookingRef,
@@ -204,8 +280,9 @@ router.post('/book', async (req, res) => {
                 clientEmail: clientData?.email,
                 bookingId: bookingResult.id,
                 bookingHash: bookingResult.hash,
-                successUrl: `${BOOKING_SUCCESS_URL}?session_id={CHECKOUT_SESSION_ID}`,
-                cancelUrl: BOOKING_CANCEL_URL
+                shop,
+                successUrl: appendQueryParam(successBaseUrl, 'session_id', '{CHECKOUT_SESSION_ID}', false),
+                cancelUrl
             });
 
         return res.json({
@@ -214,7 +291,7 @@ router.post('/book', async (req, res) => {
         });
     } catch (error) {
         console.error('Booking Error:', error.message);
-        return res.status(500).json({ success: false, error: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
@@ -225,7 +302,9 @@ async function handlePayPalCapture(req, res) {
             return res.status(400).json({ success: false, error: 'Missing PayPal orderId/token' });
         }
 
-        const captureData = await capturePayPalOrder(orderId);
+        const { storeConfig } = await resolveStoreContext(req);
+        const captureData = await capturePayPalOrder(storeConfig, orderId);
+
         if (captureData.status !== 'COMPLETED') {
             return res.status(400).json({
                 success: false,
@@ -239,11 +318,12 @@ async function handlePayPalCapture(req, res) {
         const metadata = parsePayPalCustomId(customId);
 
         if (metadata) {
-            await confirmSimplyBookBooking(metadata, `paypal:${capture?.id || orderId}`);
+            await confirmSimplyBookBooking(storeConfig, metadata, `paypal:${capture?.id || orderId}`, 'paypal');
         }
 
         if (req.method === 'GET') {
-            return res.redirect(`${BOOKING_SUCCESS_URL}?paypal_order_id=${encodeURIComponent(orderId)}`);
+            const redirectUrl = appendQueryParam(storeConfig.bookingSuccessUrl, 'paypal_order_id', orderId, true);
+            return res.redirect(redirectUrl);
         }
 
         return res.json({
@@ -254,18 +334,24 @@ async function handlePayPalCapture(req, res) {
         });
     } catch (error) {
         console.error('[PayPal] Capture error:', error.response?.data || error.message);
-        return res.status(500).json({ success: false, error: error.message });
+        return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 }
 
 router.get('/paypal/capture', handlePayPalCapture);
 router.post('/paypal/capture', handlePayPalCapture);
 
-router.post('/webhook/paypal', async (req, res) => {
+async function handlePayPalWebhook(req, res) {
     try {
-        const isValid = await verifyPayPalWebhook(req.headers, req.body);
+        const resourceCustomId = req.body?.resource?.custom_id;
+        const parsedMeta = parsePayPalCustomId(resourceCustomId);
+        const { storeConfig } = await resolveStoreContext(req, {
+            fallbackShop: parsedMeta?.shop || null
+        });
+
+        const isValid = await verifyPayPalWebhook(storeConfig, req.headers, req.body);
         if (!isValid) {
-            console.warn('[PayPal Webhook] Invalid signature');
+            console.warn(`[PayPal Webhook:${storeConfig.shop || 'default'}] Invalid signature`);
             return res.status(400).send('Invalid signature');
         }
 
@@ -274,7 +360,7 @@ router.post('/webhook/paypal', async (req, res) => {
             const resource = event.resource || {};
             const metadata = parsePayPalCustomId(resource.custom_id);
             if (metadata) {
-                await confirmSimplyBookBooking(metadata, `paypal:${resource.id || event.id}`);
+                await confirmSimplyBookBooking(storeConfig, metadata, `paypal:${resource.id || event.id}`, 'paypal');
             } else {
                 console.warn('[PayPal Webhook] PAYMENT.CAPTURE.COMPLETED missing custom_id metadata');
             }
@@ -283,18 +369,28 @@ router.post('/webhook/paypal', async (req, res) => {
         return res.status(200).json({ received: true });
     } catch (error) {
         console.error('[PayPal Webhook] Error:', error.message);
-        return res.status(500).send('Webhook processing failed');
+        return res.status(error.statusCode || 500).send('Webhook processing failed');
     }
-});
+}
+
+router.post('/webhook/paypal/:shop', handlePayPalWebhook);
+router.post('/webhook/paypal', handlePayPalWebhook);
 
 async function stripeWebhookHandler(req, res) {
     const signature = req.headers['stripe-signature'];
-    let event;
+    let storeConfig;
 
     try {
-        event = constructStripeWebhookEvent(req.body, signature);
+        ({ storeConfig } = await resolveStoreContext(req));
     } catch (error) {
-        console.error('[Stripe Webhook] Signature verification failed:', error.message);
+        return res.status(error.statusCode || 400).send(`Webhook Error: ${error.message}`);
+    }
+
+    let event;
+    try {
+        event = constructStripeWebhookEvent(storeConfig, req.body, signature);
+    } catch (error) {
+        console.error(`[Stripe Webhook:${storeConfig.shop || 'default'}] Signature verification failed:`, error.message);
         return res.status(400).send(`Webhook Error: ${error.message}`);
     }
 
@@ -302,25 +398,29 @@ async function stripeWebhookHandler(req, res) {
         if (event.type === 'checkout.session.completed') {
             const session = event.data.object;
             if (session.payment_status === 'paid') {
-                await confirmSimplyBookBooking(session.metadata, `stripe:${session.id}`);
+                await confirmSimplyBookBooking(storeConfig, session.metadata, `stripe:${session.id}`, 'stripe');
             }
         }
         return res.json({ received: true });
     } catch (error) {
-        console.error('[Stripe Webhook] Processing error:', error.message);
+        console.error(`[Stripe Webhook:${storeConfig.shop || 'default'}] Processing error:`, error.message);
         return res.status(500).json({ error: error.message });
     }
 }
 
 router.get('/services', async (req, res) => {
     try {
+        const { storeConfig } = await resolveStoreContext(req);
         const [services, locations] = await Promise.allSettled([
-            callSimplyBook('getEventList'),
-            callSimplyBook('getLocationList', [], true)
+            callSimplyBook(storeConfig, 'getEventList'),
+            callSimplyBook(storeConfig, 'getLocationList', [], true)
         ]);
 
-        const servicesData = services.status === 'fulfilled' ? services.value : {};
+        if (services.status === 'rejected') {
+            throw services.reason;
+        }
 
+        const servicesData = services.value || {};
         const locArray = (locations.status === 'fulfilled' && locations.value)
             ? (Array.isArray(locations.value) ? locations.value : Object.values(locations.value))
             : [];
@@ -354,122 +454,121 @@ router.get('/services', async (req, res) => {
 
         res.json({ success: true, data: enrichedServices });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/performers', async (req, res) => {
     try {
+        const { storeConfig } = await resolveStoreContext(req);
         const { serviceId } = req.query;
-        const allPerformers = await callSimplyBook('getUnitList');
+        const allPerformers = await callSimplyBook(storeConfig, 'getUnitList');
 
-        const respondAll = () => res.json({ success: true, data: allPerformers });
+        if (!serviceId) {
+            return res.json({ success: true, data: allPerformers });
+        }
 
-        const respondFiltered = async () => {
-            const allServices = await callSimplyBook('getEventList');
-            const selectedService = allServices[serviceId];
+        const allServices = await callSimplyBook(storeConfig, 'getEventList');
+        const selectedService = allServices[serviceId];
+        if (!selectedService) {
+            return res.status(404).json({ success: false, error: 'Service not found' });
+        }
 
-            const respondNotFound = () => res.status(404).json({ success: false, error: 'Service not found' });
+        const unitMap = selectedService.unit_map;
+        const hasUnits = unitMap && Object.keys(unitMap).length > 0;
+        const filteredPerformers = hasUnits
+            ? Object.fromEntries(
+                Object.entries(allPerformers)
+                    .filter(([unitId]) => Object.prototype.hasOwnProperty.call(unitMap, unitId))
+            )
+            : allPerformers;
 
-            const respondMatched = () => {
-                const unitMap = selectedService.unit_map;
-                const hasUnits = unitMap && Object.keys(unitMap).length > 0;
-
-                const filteredPerformers = hasUnits
-                    ? Object.fromEntries(
-                        Object.entries(allPerformers)
-                            .filter(([unitId]) => Object.prototype.hasOwnProperty.call(unitMap, unitId))
-                    )
-                    : allPerformers;
-
-                return res.json({ success: true, data: filteredPerformers });
-            };
-
-            return selectedService ? respondMatched() : respondNotFound();
-        };
-
-        return serviceId ? respondFiltered() : respondAll();
+        return res.json({ success: true, data: filteredPerformers });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/first-working-day', async (req, res) => {
     try {
         const { unitId } = req.query;
-        const missing = !unitId;
-        const date = missing ? null : await callSimplyBook('getFirstWorkingDay', [unitId]);
-
-        return missing
-            ? res.status(400).json({ error: 'Missing unitId' })
-            : res.json({ success: true, date });
+        if (!unitId) {
+            return res.status(400).json({ error: 'Missing unitId' });
+        }
+        const { storeConfig } = await resolveStoreContext(req);
+        const date = await callSimplyBook(storeConfig, 'getFirstWorkingDay', [unitId]);
+        return res.json({ success: true, date });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/calendar', async (req, res) => {
     try {
         const { year, month, unitId } = req.query;
-        const missing = !year || !month || !unitId;
-        const calendar = missing ? null : await callSimplyBook('getWorkCalendar', [year, month, unitId]);
-
-        return missing
-            ? res.status(400).json({ error: 'Missing params' })
-            : res.json({ success: true, data: calendar });
+        if (!year || !month || !unitId) {
+            return res.status(400).json({ error: 'Missing params' });
+        }
+        const { storeConfig } = await resolveStoreContext(req);
+        const calendar = await callSimplyBook(storeConfig, 'getWorkCalendar', [year, month, unitId]);
+        return res.json({ success: true, data: calendar });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/slots', async (req, res) => {
     try {
         const { date, eventId, unitId, count } = req.query;
-        const missing = !date || !eventId || !unitId;
-        const matrix = missing
-            ? null
-            : await callSimplyBook('getStartTimeMatrix', [date, date, eventId, unitId, parseInt(count) || 1]);
-
-        return missing
-            ? res.status(400).json({ error: 'Missing params' })
-            : res.json({ success: true, data: matrix });
+        if (!date || !eventId || !unitId) {
+            return res.status(400).json({ error: 'Missing params' });
+        }
+        const { storeConfig } = await resolveStoreContext(req);
+        const matrix = await callSimplyBook(storeConfig, 'getStartTimeMatrix', [
+            date,
+            date,
+            eventId,
+            unitId,
+            parseInt(count, 10) || 1
+        ]);
+        return res.json({ success: true, data: matrix });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/intake-forms', async (req, res) => {
     try {
         const { serviceId } = req.query;
-        const missing = !serviceId;
-        const fieldsRaw = missing ? null : await callSimplyBook('getAdditionalFields', [serviceId]);
+        if (!serviceId) {
+            return res.status(400).json({ success: false, error: 'Missing serviceId' });
+        }
+        const { storeConfig } = await resolveStoreContext(req);
+        const fieldsRaw = await callSimplyBook(storeConfig, 'getAdditionalFields', [serviceId]);
         const fieldsArray = fieldsRaw
             ? (Array.isArray(fieldsRaw) ? fieldsRaw : Object.values(fieldsRaw))
             : [];
-
-        return missing
-            ? res.status(400).json({ success: false, error: 'Missing serviceId' })
-            : res.json({ success: true, data: fieldsArray });
+        return res.json({ success: true, data: fieldsArray });
     } catch (error) {
         console.error('Error fetching intake forms:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
 router.get('/validate-promo', async (req, res) => {
     try {
         const { code } = req.query;
-        const missing = !code;
-        const promoInfo = missing ? null : await callSimplyBook('getPromocodeInfo', [code]);
-
-        return missing
-            ? res.status(400).json({ success: false, error: 'Missing promo code' })
-            : (promoInfo
-                ? res.json({ success: true, data: promoInfo })
-                : res.json({ success: false, error: 'Invalid promo code' }));
+        if (!code) {
+            return res.status(400).json({ success: false, error: 'Missing promo code' });
+        }
+        const { storeConfig } = await resolveStoreContext(req);
+        const promoInfo = await callSimplyBook(storeConfig, 'getPromocodeInfo', [code]);
+        return promoInfo
+            ? res.json({ success: true, data: promoInfo })
+            : res.json({ success: false, error: 'Invalid promo code' });
     } catch (error) {
         console.error('Error validating promo code:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 

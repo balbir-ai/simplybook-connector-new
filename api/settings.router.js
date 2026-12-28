@@ -1,0 +1,514 @@
+const express = require('express');
+const axios = require('axios');
+const {
+    isDatabaseConfigured,
+    getStoreSettings,
+    getPublicStoreSettings,
+    upsertStoreSettings,
+    DEFAULT_COUNTRY_FIELD_HASH
+} = require('./db');
+const {
+    PUBLIC_BASE_URL,
+    authenticateAdminEntry,
+    requireAdminApiAuth
+} = require('./shopify');
+const { getPaymentProvidersStatus } = require('./payments');
+
+const settingsRouter = express.Router();
+const SIMPLYBOOK_URL = 'https://user-api.simplybook.me';
+
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function renderInstallPage() {
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SimplyBook Connector — Install on Shopify</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f6f7; color: #202223; margin: 0; padding: 40px 16px; }
+    .card { max-width: 520px; margin: 0 auto; background: #fff; border: 1px solid #e1e3e5; border-radius: 12px; padding: 28px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #5c5f62; font-size: 14px; line-height: 1.5; margin: 0 0 20px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #c9cccf; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
+    button { width: 100%; background: #008060; color: #fff; border: 0; border-radius: 8px; padding: 11px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #006e52; }
+    .hint { font-size: 12px; color: #6d7175; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>SimplyBook Connector</h1>
+    <p>Install or open this app for your Shopify store to manage per-store SimplyBook.me, Stripe, PayPal, and booking redirect settings.</p>
+    <form action="/api/auth" method="GET">
+      <label for="shop">Shopify Store Domain</label>
+      <input id="shop" name="shop" type="text" placeholder="your-store.myshopify.com" required pattern="[a-zA-Z0-9][a-zA-Z0-9-]*\\.myshopify\\.com" />
+      <button type="submit">Continue with Shopify</button>
+    </form>
+    <div class="hint">Tip: You can also launch this page directly from your Shopify Admin &rarr; Apps menu.</div>
+  </div>
+</body>
+</html>`;
+}
+
+function renderSettingsPage(shop) {
+    const safeShop = escapeHtml(shop);
+    const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
+    const stripeWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/stripe/${shop}`);
+    const paypalWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/paypal/${shop}`);
+    const appProxyUrl = escapeHtml(`https://${shop}/apps/booking`);
+    const dbReady = isDatabaseConfigured();
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SimplyBook Connector Settings — ${safeShop}</title>
+  <style>
+    :root { --bg: #f6f6f7; --card: #ffffff; --border: #e1e3e5; --text: #202223; --muted: #5c5f62; --primary: #008060; --primary-hover: #006e52; --warn-bg: #fff5ea; --warn-border: #e1b878; --ok-bg: #e3f1df; --ok-text: #108043; --err-bg: #fbeae5; --err-text: #d72c0d; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 28px 16px 64px; }
+    .container { max-width: 820px; margin: 0 auto; }
+    .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+    .header h1 { margin: 0; font-size: 22px; }
+    .shop-pill { background: #e4e5e7; color: #202223; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; }
+    .banner { padding: 12px 16px; border-radius: 10px; font-size: 13px; margin-bottom: 16px; line-height: 1.45; }
+    .banner.warn { background: var(--warn-bg); border: 1px solid var(--warn-border); }
+    .banner.ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid #95c9b4; }
+    .banner.err { background: var(--err-bg); color: var(--err-text); border: 1px solid #e0b3b2; }
+    .status-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .badge { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #e4e5e7; color: #444; }
+    .badge.ok { background: var(--ok-bg); color: var(--ok-text); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+    .card h2 { margin: 0 0 4px; font-size: 16px; }
+    .card .desc { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+    .field { margin-bottom: 14px; }
+    .field:last-child { margin-bottom: 0; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 5px; }
+    input[type="text"], input[type="url"], input[type="password"], select { width: 100%; padding: 9px 11px; border: 1px solid #c9cccf; border-radius: 8px; font-size: 14px; background: #fff; }
+    .meta { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .clear-opt { display: inline-flex; align-items: center; gap: 4px; font-weight: 400; font-size: 12px; color: #8c2d19; cursor: pointer; margin: 0; }
+    .copy-box { display: flex; align-items: center; gap: 8px; background: #f6f6f7; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .copy-box code { flex: 1; }
+    .btn { background: var(--primary); color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    .btn:hover { background: var(--primary-hover); }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-secondary { background: #fff; color: var(--text); border: 1px solid #c9cccf; padding: 7px 12px; font-size: 12px; border-radius: 7px; cursor: pointer; font-weight: 600; }
+    .btn-secondary:hover { background: #f1f2f3; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>SimplyBook Connector — App Settings</h1>
+      </div>
+      <div class="shop-pill">${safeShop}</div>
+    </div>
+
+    ${dbReady ? '' : '<div class="banner warn"><strong>Warning:</strong> <code>DATABASE_URL</code> is not configured on the server. Settings saved here will only persist in memory until PostgreSQL is connected in Vercel environment variables.</div>'}
+
+    <div id="alertBox" class="banner hidden"></div>
+
+    <div class="status-row" id="statusBadges">
+      <span class="badge" id="badgeSimplybook">SimplyBook: Loading...</span>
+      <span class="badge" id="badgeStripe">Stripe: Loading...</span>
+      <span class="badge" id="badgePayPal">PayPal: Loading...</span>
+    </div>
+
+    <form id="settingsForm">
+      <div class="card">
+        <h2>Store &amp; Redirect Settings</h2>
+        <p class="desc">Store-specific booking pages and checkout currency for <strong>${safeShop}</strong>.</p>
+        <div class="field">
+          <label for="bookingSuccessUrl">Booking Success URL</label>
+          <input id="bookingSuccessUrl" name="bookingSuccessUrl" type="url" placeholder="https://${safeShop}/pages/booking-success" />
+        </div>
+        <div class="field">
+          <label for="bookingCancelUrl">Booking Cancel URL</label>
+          <input id="bookingCancelUrl" name="bookingCancelUrl" type="url" placeholder="https://${safeShop}/pages/booking-cancel" />
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="currency">Checkout Currency (ISO 4217)</label>
+            <input id="currency" name="currency" type="text" maxlength="3" placeholder="EUR" style="text-transform:uppercase;" />
+          </div>
+          <div class="field">
+            <label for="simplybookCountryFieldHash">SimplyBook Country Field Hash (Optional)</label>
+            <input id="simplybookCountryFieldHash" name="simplybookCountryFieldHash" type="text" placeholder="${escapeHtml(DEFAULT_COUNTRY_FIELD_HASH)}" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>SimplyBook.me Credentials</h2>
+        <p class="desc">Secrets are encrypted at rest (AES-256-GCM). Leave secret inputs blank to keep existing saved values.</p>
+        <div class="field">
+          <label for="simplybookCompanyLogin">Company Login</label>
+          <input id="simplybookCompanyLogin" name="simplybookCompanyLogin" type="text" placeholder="your_company_login" autocomplete="off" />
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="simplybookApiKey">API Key</label>
+            <input id="simplybookApiKey" name="simplybookApiKey" type="password" placeholder="Enter new API key" autocomplete="new-password" />
+            <div class="meta">
+              <span id="simplybookApiKeyStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearSimplybookApiKeyWrap"><input type="checkbox" id="clearSimplybookApiKey" /> Clear</label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="simplybookApiSecret">API Secret</label>
+            <input id="simplybookApiSecret" name="simplybookApiSecret" type="password" placeholder="Enter new API secret" autocomplete="new-password" />
+            <div class="meta">
+              <span id="simplybookApiSecretStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearSimplybookApiSecretWrap"><input type="checkbox" id="clearSimplybookApiSecret" /> Clear</label>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top: 12px;">
+          <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Stripe Payments (Per-Store)</h2>
+        <p class="desc">Configure this store's Stripe keys and register the store-specific webhook URL below in Stripe Dashboard (event: <code>checkout.session.completed</code>).</p>
+        <div class="grid">
+          <div class="field">
+            <label for="stripeSecretKey">Stripe Secret Key</label>
+            <input id="stripeSecretKey" name="stripeSecretKey" type="password" placeholder="sk_test_... or sk_live_..." autocomplete="new-password" />
+            <div class="meta">
+              <span id="stripeSecretKeyStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearStripeSecretKeyWrap"><input type="checkbox" id="clearStripeSecretKey" /> Clear</label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="stripeWebhookSecret">Stripe Webhook Secret</label>
+            <input id="stripeWebhookSecret" name="stripeWebhookSecret" type="password" placeholder="whsec_..." autocomplete="new-password" />
+            <div class="meta">
+              <span id="stripeWebhookSecretStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearStripeWebhookSecretWrap"><input type="checkbox" id="clearStripeWebhookSecret" /> Clear</label>
+            </div>
+          </div>
+        </div>
+        <div class="field" style="margin-top: 14px;">
+          <label>Store Stripe Webhook Endpoint</label>
+          <div class="copy-box">
+            <code id="stripeWebhookUrl">${stripeWebhookUrl}</code>
+            <button type="button" class="btn-secondary" onclick="copyText('stripeWebhookUrl')">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>PayPal Payments (Per-Store)</h2>
+        <p class="desc">Configure this store's PayPal REST app credentials and register the store-specific webhook URL below in PayPal Developer Dashboard (event: <code>PAYMENT.CAPTURE.COMPLETED</code>).</p>
+        <div class="grid">
+          <div class="field">
+            <label for="paypalMode">PayPal Mode</label>
+            <select id="paypalMode" name="paypalMode">
+              <option value="sandbox">Sandbox (Test)</option>
+              <option value="live">Live (Production)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="paypalWebhookId">PayPal Webhook ID</label>
+            <input id="paypalWebhookId" name="paypalWebhookId" type="text" placeholder="PayPal Webhook ID" autocomplete="off" />
+          </div>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="paypalClientId">PayPal Client ID</label>
+            <input id="paypalClientId" name="paypalClientId" type="text" placeholder="PayPal Client ID" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="paypalClientSecret">PayPal Client Secret</label>
+            <input id="paypalClientSecret" name="paypalClientSecret" type="password" placeholder="Enter new PayPal Client Secret" autocomplete="new-password" />
+            <div class="meta">
+              <span id="paypalClientSecretStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearPaypalClientSecretWrap"><input type="checkbox" id="clearPaypalClientSecret" /> Clear</label>
+            </div>
+          </div>
+        </div>
+        <div class="field" style="margin-top: 14px;">
+          <label>Store PayPal Webhook Endpoint</label>
+          <div class="copy-box">
+            <code id="paypalWebhookUrl">${paypalWebhookUrl}</code>
+            <button type="button" class="btn-secondary" onclick="copyText('paypalWebhookUrl')">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Storefront App Proxy</h2>
+        <p class="desc">Your Shopify theme calls these store-scoped proxy routes automatically with Shopify HMAC verification.</p>
+        <div class="copy-box">
+          <code id="appProxyUrl">${appProxyUrl}</code>
+          <button type="button" class="btn-secondary" onclick="copyText('appProxyUrl')">Copy</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <span id="lastUpdated" style="font-size: 12px; color: #5c5f62;"></span>
+        <button type="submit" class="btn" id="saveBtn">Save Store Settings</button>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    function showAlert(type, message) {
+      const box = document.getElementById('alertBox');
+      box.className = 'banner ' + type;
+      box.textContent = message;
+    }
+
+    function copyText(id) {
+      const text = document.getElementById(id).textContent;
+      navigator.clipboard.writeText(text).then(() => showAlert('ok', 'Copied to clipboard: ' + text));
+    }
+
+    function setSecretUI(fieldKey, hasValue, masked) {
+      const statusEl = document.getElementById(fieldKey + 'Status');
+      const clearWrap = document.getElementById('clear' + fieldKey.charAt(0).toUpperCase() + fieldKey.slice(1) + 'Wrap');
+      const clearChk = document.getElementById('clear' + fieldKey.charAt(0).toUpperCase() + fieldKey.slice(1));
+      const inputEl = document.getElementById(fieldKey);
+      inputEl.value = '';
+      clearChk.checked = false;
+      if (hasValue) {
+        statusEl.textContent = 'Saved: ' + masked;
+        clearWrap.classList.remove('hidden');
+      } else {
+        statusEl.textContent = 'Not saved';
+        clearWrap.classList.add('hidden');
+      }
+    }
+
+    function applySettings(s) {
+      document.getElementById('bookingSuccessUrl').value = s.bookingSuccessUrl || '';
+      document.getElementById('bookingCancelUrl').value = s.bookingCancelUrl || '';
+      document.getElementById('currency').value = s.currency || 'EUR';
+      document.getElementById('simplybookCompanyLogin').value = s.simplybookCompanyLogin || '';
+      document.getElementById('simplybookCountryFieldHash').value = s.simplybookCountryFieldHash || '';
+      document.getElementById('paypalClientId').value = s.paypalClientId || '';
+      document.getElementById('paypalWebhookId').value = s.paypalWebhookId || '';
+      document.getElementById('paypalMode').value = s.paypalMode === 'live' ? 'live' : 'sandbox';
+
+      setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
+      setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
+      setSecretUI('stripeSecretKey', s.hasStripeSecretKey, s.stripeSecretKeyMasked);
+      setSecretUI('stripeWebhookSecret', s.hasStripeWebhookSecret, s.stripeWebhookSecretMasked);
+      setSecretUI('paypalClientSecret', s.hasPaypalClientSecret, s.paypalClientSecretMasked);
+
+      const sbOk = Boolean(s.simplybookCompanyLogin && s.hasSimplybookApiKey && s.hasSimplybookApiSecret);
+      const bSb = document.getElementById('badgeSimplybook');
+      bSb.textContent = sbOk ? 'SimplyBook: Configured' : 'SimplyBook: Incomplete';
+      bSb.className = 'badge' + (sbOk ? ' ok' : '');
+
+      const bSt = document.getElementById('badgeStripe');
+      bSt.textContent = s.hasStripeSecretKey ? ('Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)')) : 'Stripe: Not Configured';
+      bSt.className = 'badge' + (s.hasStripeSecretKey && s.hasStripeWebhookSecret ? ' ok' : '');
+
+      const ppOk = Boolean(s.paypalClientId && s.hasPaypalClientSecret);
+      const bPp = document.getElementById('badgePayPal');
+      bPp.textContent = ppOk ? ('PayPal: ' + s.paypalMode.toUpperCase() + (s.paypalWebhookId ? '' : ' (No Webhook ID)')) : 'PayPal: Not Configured';
+      bPp.className = 'badge' + (ppOk && s.paypalWebhookId ? ' ok' : '');
+
+      document.getElementById('lastUpdated').textContent = s.updatedAt
+        ? ('Last saved: ' + new Date(s.updatedAt).toLocaleString())
+        : 'Not saved to database yet';
+    }
+
+    async function loadSettings() {
+      const res = await fetch('/api/admin/settings', {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'same-origin'
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showAlert('err', data.error || 'Failed to load store settings.');
+        return;
+      }
+      applySettings(data.settings);
+    }
+
+    document.getElementById('settingsForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('saveBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+
+      const payload = {
+        bookingSuccessUrl: document.getElementById('bookingSuccessUrl').value.trim(),
+        bookingCancelUrl: document.getElementById('bookingCancelUrl').value.trim(),
+        currency: document.getElementById('currency').value.trim().toUpperCase(),
+        simplybookCompanyLogin: document.getElementById('simplybookCompanyLogin').value.trim(),
+        simplybookCountryFieldHash: document.getElementById('simplybookCountryFieldHash').value.trim(),
+        simplybookApiKey: document.getElementById('simplybookApiKey').value.trim(),
+        simplybookApiSecret: document.getElementById('simplybookApiSecret').value.trim(),
+        clearSimplybookApiKey: document.getElementById('clearSimplybookApiKey').checked,
+        clearSimplybookApiSecret: document.getElementById('clearSimplybookApiSecret').checked,
+        stripeSecretKey: document.getElementById('stripeSecretKey').value.trim(),
+        stripeWebhookSecret: document.getElementById('stripeWebhookSecret').value.trim(),
+        clearStripeSecretKey: document.getElementById('clearStripeSecretKey').checked,
+        clearStripeWebhookSecret: document.getElementById('clearStripeWebhookSecret').checked,
+        paypalMode: document.getElementById('paypalMode').value,
+        paypalClientId: document.getElementById('paypalClientId').value.trim(),
+        paypalClientSecret: document.getElementById('paypalClientSecret').value.trim(),
+        paypalWebhookId: document.getElementById('paypalWebhookId').value.trim(),
+        clearPaypalClientSecret: document.getElementById('clearPaypalClientSecret').checked
+      };
+
+      try {
+        const res = await fetch('/api/admin/settings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          showAlert('err', data.error || 'Failed to save settings.');
+        } else {
+          applySettings(data.settings);
+          showAlert('ok', 'Store settings saved successfully.');
+        }
+      } catch (err) {
+        showAlert('err', 'Network error while saving settings: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Store Settings';
+      }
+    });
+
+    document.getElementById('testSimplybookBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('testSimplybookBtn');
+      btn.disabled = true;
+      btn.textContent = 'Testing...';
+      try {
+        const res = await fetch('/api/admin/settings/test-simplybook', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          credentials: 'same-origin'
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showAlert('ok', 'SimplyBook.me connection verified successfully for ' + data.companyLogin + '.');
+        } else {
+          showAlert('err', data.error || 'SimplyBook.me connection test failed.');
+        }
+      } catch (err) {
+        showAlert('err', 'Connection test error: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Test Saved SimplyBook Connection';
+      }
+    });
+
+    loadSettings();
+  </script>
+</body>
+</html>`;
+}
+
+// Settings UI entry point (handles Shopify Admin launch + direct visit)
+settingsRouter.get('/app/settings', authenticateAdminEntry, (req, res) => {
+    if (!req.adminShop) {
+        return res.type('html').send(renderInstallPage());
+    }
+    return res.type('html').send(renderSettingsPage(req.adminShop));
+});
+
+// Admin API: load current store's settings (secrets masked)
+settingsRouter.get('/api/admin/settings', requireAdminApiAuth, async (req, res) => {
+    try {
+        const settings = await getPublicStoreSettings(req.adminShop);
+        const full = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        return res.json({
+            success: true,
+            settings,
+            providers: getPaymentProvidersStatus(full),
+            endpoints: {
+                appProxy: `https://${req.adminShop}/apps/booking`,
+                stripeWebhook: `${PUBLIC_BASE_URL}/api/webhook/stripe/${req.adminShop}`,
+                paypalWebhook: `${PUBLIC_BASE_URL}/api/webhook/paypal/${req.adminShop}`
+            }
+        });
+    } catch (error) {
+        console.error('[Settings] Load error:', error.message);
+        return res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// Admin API: save current store's settings
+settingsRouter.post('/api/admin/settings', requireAdminApiAuth, async (req, res) => {
+    try {
+        const settings = await upsertStoreSettings(req.adminShop, req.body || {});
+        return res.json({
+            success: true,
+            settings
+        });
+    } catch (error) {
+        console.error('[Settings] Save error:', error.message);
+        return res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+// Admin API: test saved SimplyBook credentials for current store
+settingsRouter.post('/api/admin/settings/test-simplybook', requireAdminApiAuth, async (req, res) => {
+    try {
+        const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        if (!storeConfig.simplybookCompanyLogin || !storeConfig.simplybookApiKey) {
+            return res.status(400).json({
+                success: false,
+                error: 'Save SimplyBook Company Login and API Key first before testing.'
+            });
+        }
+
+        const loginResponse = await axios.post(`${SIMPLYBOOK_URL}/login`, {
+            jsonrpc: '2.0',
+            method: 'getToken',
+            params: [storeConfig.simplybookCompanyLogin, storeConfig.simplybookApiKey],
+            id: 1
+        }, { timeout: 10000 });
+
+        if (loginResponse.data?.error) {
+            return res.status(400).json({
+                success: false,
+                error: `SimplyBook login failed: ${loginResponse.data.error.message}`
+            });
+        }
+
+        return res.json({
+            success: true,
+            companyLogin: storeConfig.simplybookCompanyLogin
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            error: `SimplyBook test failed: ${error.message}`
+        });
+    }
+});
+
+module.exports = {
+    settingsRouter,
+    renderInstallPage,
+    renderSettingsPage
+};

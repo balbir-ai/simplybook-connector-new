@@ -2,7 +2,7 @@
 
 client_id = "YOUR_SHOPIFY_API_KEY"
 name = "mh-consultation-booking"
-application_url = "https://mh-consultation-booking-olive.vercel.app"
+application_url = "https://your-vercel-app.vercel.app"
 embedded = false
 
 [build]
@@ -12,15 +12,19 @@ include_config_on_deploy = true
 [webhooks]
 api_version = "2025-01"
 
+  [[webhooks.subscriptions]]
+  topics = [ "app/uninstalled" ]
+  uri = "/api/webhooks"
+
 [access_scopes]
 scopes = "write_app_proxy"
 
 [auth]
 redirect_urls = [
-  "https://mh-consultation-booking-olive.vercel.app/api/auth/callback"
+  "https://your-vercel-app.vercel.app/api/auth/callback"
 ]
 
 [app_proxy]
-url = "https://mh-consultation-booking-olive.vercel.app/proxy"
+url = "https://your-vercel-app.vercel.app/proxy"
 prefix = "apps"
 subpath = "booking"
