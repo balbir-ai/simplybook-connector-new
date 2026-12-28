@@ -17,7 +17,7 @@ Set these **once** in your Vercel project (**Project Settings → Environment Va
 | `SHOPIFY_API_KEY` | **Yes** | Shopify App Client ID from Shopify Partners / Dev Dashboard. |
 | `SHOPIFY_API_SECRET` | **Yes** | Shopify App Client Secret (OAuth, App Proxy HMAC verification, admin session signing). |
 | `SHOPIFY_APP_SCOPES` | Optional | Comma-separated OAuth scopes (defaults to `write_app_proxy`). |
-| `DATABASE_URL` | **Yes** | PostgreSQL connection string (Neon, Supabase, or Vercel Postgres). Tables are auto-created on first request (see `sql/schema.sql`). |
+| `DATABASE_URL` *(or `POSTGRES_URL`)* | **Yes** | PostgreSQL connection string. Vercel's Supabase integration automatically injects `POSTGRES_URL` (also supports `DATABASE_URL`, `POSTGRES_PRISMA_URL`, `POSTGRES_URL_NON_POOLING`). Tables are auto-created on first request (see `sql/schema.sql`). |
 | `SETTINGS_ENCRYPTION_KEY` | **Yes** | 32-byte secret (64 hex chars recommended) for AES-256-GCM encryption of per-store API keys in PostgreSQL. Generate with: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 | `DATABASE_SSL` | Optional | Override SSL auto-detection (`true` or `false`). |
 | `PORT` | Local only | Local dev port (defaults to `3000`; not needed on Vercel). |

@@ -23,8 +23,18 @@ function normalizeShop(raw) {
     return SHOP_DOMAIN_RE.test(cleaned) ? cleaned : null;
 }
 
+function getDatabaseUrl() {
+    return (
+        process.env.DATABASE_URL ||
+        process.env.POSTGRES_URL ||
+        process.env.POSTGRES_PRISMA_URL ||
+        process.env.POSTGRES_URL_NON_POOLING ||
+        ''
+    ).trim();
+}
+
 function isDatabaseConfigured() {
-    return Boolean((process.env.DATABASE_URL || '').trim());
+    return Boolean(getDatabaseUrl());
 }
 
 function shouldUseSsl(connectionString) {
@@ -38,22 +48,37 @@ function shouldUseSsl(connectionString) {
     );
 }
 
+function sanitizeConnectionStringForSsl(rawUrl, useSsl) {
+    if (!useSsl) return rawUrl;
+    try {
+        const parsed = new URL(rawUrl);
+        parsed.searchParams.delete('sslmode');
+        parsed.searchParams.delete('uselibpqcompat');
+        parsed.searchParams.delete('pgbouncer');
+        return parsed.toString();
+    } catch {
+        return rawUrl;
+    }
+}
+
 function getPool() {
-    if (!isDatabaseConfigured()) {
+    const rawUrl = getDatabaseUrl();
+    if (!rawUrl) {
         if (!warnedNoDb) {
             warnedNoDb = true;
             console.warn(
-                '[DB] DATABASE_URL is not configured; using ephemeral in-memory storage. Configure PostgreSQL (DATABASE_URL) for multi-store persistence on Vercel.'
+                '[DB] DATABASE_URL / POSTGRES_URL is not configured; using ephemeral in-memory storage. Configure PostgreSQL for multi-store persistence on Vercel.'
             );
         }
         return null;
     }
 
     if (!pool) {
-        const connectionString = process.env.DATABASE_URL.trim();
+        const useSsl = shouldUseSsl(rawUrl);
+        const connectionString = sanitizeConnectionStringForSsl(rawUrl, useSsl);
         pool = new Pool({
             connectionString,
-            ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
+            ssl: useSsl ? { rejectUnauthorized: false } : undefined,
             max: 5,
             idleTimeoutMillis: 10000,
             connectionTimeoutMillis: 10000
