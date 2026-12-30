@@ -118,8 +118,9 @@ async function createStripeCheckoutSession(storeConfig, {
 
     const expiresAt = Math.floor(Date.now() / 1000) + 30 * 60;
 
+    // Omit deprecated `payment_method_types` (removed in Stripe API 2026-09-30.endive+)
+    // so Stripe uses Dynamic Payment Methods managed per-store in Stripe Dashboard.
     const session = await stripe.checkout.sessions.create({
-        payment_method_types: ['card'],
         mode: 'payment',
         expires_at: expiresAt,
         customer_email: clientEmail || undefined,

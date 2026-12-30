@@ -216,6 +216,8 @@ function createPackagesRouter(rpcDeps) {
                 companyLogin: storeConfig.simplybookCompanyLogin,
                 timezone: companyDetails.timezone,
                 currentDate: companyDetails.currentDate,
+                serverTimestamp: companyDetails.serverTimestamp || new Date().toISOString(),
+                paymentTimeoutMinutes: companyDetails.paymentTimeoutMinutes ?? null,
                 currency: storeConfig.currency,
                 paymentProviders: providers,
                 data: packages
@@ -287,9 +289,9 @@ function createPackagesRouter(rpcDeps) {
             const startDateInput = String(req.body?.startDate || '').trim();
             const couponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim() : '';
             const customer = req.body?.customer || req.body?.clientData || {};
-            const customerName = String(customer.name || '').trim();
-            const customerEmail = String(customer.email || '').trim().toLowerCase();
-            const customerPhone = String(customer.phone || '').trim();
+            const customerName = String(customer.name || clientSession?.name || '').trim();
+            const customerEmail = String(customer.email || clientSession?.email || '').trim().toLowerCase();
+            const customerPhone = String(customer.phone || clientSession?.phone || '').trim();
 
             if (!packageId) {
                 return res.status(400).json({ success: false, error: 'Missing packageId.' });

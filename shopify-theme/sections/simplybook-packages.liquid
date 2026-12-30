@@ -687,9 +687,40 @@
     border-radius: 50%; animation: sbpSpin-{{ sid }} 0.7s linear infinite;
   }
   @keyframes sbpSpin-{{ sid }} { to { transform: rotate(360deg); } }
+  /* Order Summary Table (Matches Native SimplyBook Checkout within MAPI Theme) */
+  #sb-pkg-{{ sid }} .sbp-os-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    border-bottom: 1px solid #D3A670; padding-bottom: 12px; margin-bottom: 14px;
+  }
+  #sb-pkg-{{ sid }} .sbp-os-head h4 { margin: 0; font-size: 19px; font-weight: 700; color: #423430; border: 0; padding: 0; }
+  #sb-pkg-{{ sid }} .sbp-os-dates { text-align: right; font-size: 12.5px; line-height: 1.5; color: #7d6b61; }
+  #sb-pkg-{{ sid }} .sbp-os-dates strong { color: #423430; font-weight: 600; }
+  #sb-pkg-{{ sid }} .sbp-os-table {
+    width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 13.5px;
+  }
+  #sb-pkg-{{ sid }} .sbp-os-table th {
+    text-align: left; padding: 8px 8px; font-size: 12px; font-weight: 700; color: #423430;
+    background: rgba(182, 132, 72, 0.16); border-bottom: 1px solid #D3A670;
+  }
+  #sb-pkg-{{ sid }} .sbp-os-table th.num,
+  #sb-pkg-{{ sid }} .sbp-os-table td.num { text-align: right; white-space: nowrap; }
+  #sb-pkg-{{ sid }} .sbp-os-table td {
+    padding: 10px 8px; vertical-align: top; color: #423430; border-bottom: 1px solid rgba(211, 166, 112, 0.45);
+  }
+  #sb-pkg-{{ sid }} .sbp-os-item-name { font-weight: 600; color: #423430; }
+  #sb-pkg-{{ sid }} .sbp-os-item-sub { font-size: 12px; color: #7d6b61; margin-top: 3px; }
+  #sb-pkg-{{ sid }} .sbp-os-coupon-pill {
+    display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; padding: 5px 10px;
+    border-radius: 8px; background: #fffdf9; border: 1px solid #D3A670; font-size: 12.5px; color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-os-coupon-pill button {
+    background: none; border: none; color: #9e2412; font-weight: 700; cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1;
+  }
   @media (max-width: 780px) {
     #sb-pkg-{{ sid }} .sbp-checkout-modal { padding: 20px 16px; border-radius: 18px; }
     #sb-pkg-{{ sid }} .sbp-co-grid { grid-template-columns: 1fr; }
+    #sb-pkg-{{ sid }} .sbp-os-head { flex-direction: column; }
+    #sb-pkg-{{ sid }} .sbp-os-dates { text-align: left; }
   }
   /* Client Auth Bar & Modal inside Packages Section */
   #sb-pkg-{{ sid }} .sbp-auth-bar {
@@ -840,39 +871,41 @@
       </button>
       <div class="sbp-popup-header">
         <h3 class="sbp-popup-title" data-sbp-co-title>Complete Package Purchase</h3>
-        <div class="sbp-popup-meta" data-sbp-co-sub>Review your wellness program, select a start date, and choose your payment method.</div>
+        <div class="sbp-popup-meta" data-sbp-co-sub>Review your order summary and choose your payment method.</div>
       </div>
       <div class="sbp-co-scroll">
         <div class="sbp-co-alert err" data-sbp-co-alert hidden role="alert"></div>
         <div class="sbp-co-grid" data-sbp-co-body>
           <div class="sbp-co-box">
-            <h4 data-sbp-co-pkg-name>Package Summary</h4>
+            <div class="sbp-os-head">
+              <h4 data-sbp-co-pkg-name>Order summary</h4>
+              <div class="sbp-os-dates" data-sbp-co-dates></div>
+            </div>
             <div data-sbp-co-summary-lines></div>
+            <div class="sbp-co-line" data-sbp-co-disc-row hidden>
+              <span>Total discount:</span>
+              <strong data-sbp-co-disc-val>$0.00</strong>
+            </div>
             <div class="sbp-co-total">
               <span>Total amount:</span>
               <strong data-sbp-co-total>$0.00</strong>
             </div>
-            <div style="font-size:12.5px;color:#7d6b61;line-height:1.45;">
-              Your consultation credits will be activated after payment confirmation. You will receive personalized booking links by email to schedule each session at your convenience.
-            </div>
           </div>
 
           <div>
-            <div class="sbp-co-field">
-              <label for="sbp-name-{{ sid }}">Full Name *</label>
-              <input id="sbp-name-{{ sid }}" type="text" class="sbp-co-input" placeholder="Enter your full name" data-sbp-co-name />
-            </div>
-            <div class="sbp-co-field">
-              <label for="sbp-email-{{ sid }}">Email Address *</label>
-              <input id="sbp-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="Enter your email address" data-sbp-co-email />
-            </div>
-            <div class="sbp-co-field">
-              <label for="sbp-phone-{{ sid }}">Phone Number</label>
-              <input id="sbp-phone-{{ sid }}" type="tel" class="sbp-co-input" placeholder="Enter your phone number" data-sbp-co-phone />
-            </div>
-            <div class="sbp-co-field">
-              <label for="sbp-start-{{ sid }}">Package Start Date *</label>
-              <input id="sbp-start-{{ sid }}" type="date" class="sbp-co-input" data-sbp-co-start />
+            <div data-sbp-guest-fields>
+              <div class="sbp-co-field">
+                <label for="sbp-name-{{ sid }}">Full Name *</label>
+                <input id="sbp-name-{{ sid }}" type="text" class="sbp-co-input" placeholder="Enter your full name" data-sbp-co-name />
+              </div>
+              <div class="sbp-co-field">
+                <label for="sbp-email-{{ sid }}">Email Address *</label>
+                <input id="sbp-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="Enter your email address" data-sbp-co-email />
+              </div>
+              <div class="sbp-co-field">
+                <label for="sbp-phone-{{ sid }}">Phone Number</label>
+                <input id="sbp-phone-{{ sid }}" type="tel" class="sbp-co-input" placeholder="Enter your phone number" data-sbp-co-phone />
+              </div>
             </div>
             <div class="sbp-co-field">
               <label for="sbp-coupon-{{ sid }}">Have a voucher / coupon code?</label>
@@ -997,6 +1030,8 @@
 
   let packagesList = [];
   let defaultStartDate = '';
+  let storeTimezone = '';
+  let paymentTimeoutMinutes = null;
   let paymentProviders = { stripe: { configured: false }, paypal: { configured: false } };
 
   const coOverlay = root.querySelector('[data-sbp-co-overlay]');
@@ -1004,12 +1039,15 @@
   const coBody = root.querySelector('[data-sbp-co-body]');
   const coConfirm = root.querySelector('[data-sbp-co-confirm]');
   const coPkgName = root.querySelector('[data-sbp-co-pkg-name]');
+  const coDatesEl = root.querySelector('[data-sbp-co-dates]');
   const coLines = root.querySelector('[data-sbp-co-summary-lines]');
+  const coDiscRow = root.querySelector('[data-sbp-co-disc-row]');
+  const coDiscVal = root.querySelector('[data-sbp-co-disc-val]');
   const coTotal = root.querySelector('[data-sbp-co-total]');
+  const coGuestFields = root.querySelector('[data-sbp-guest-fields]');
   const coName = root.querySelector('[data-sbp-co-name]');
   const coEmail = root.querySelector('[data-sbp-co-email]');
   const coPhone = root.querySelector('[data-sbp-co-phone]');
-  const coStart = root.querySelector('[data-sbp-co-start]');
   const coCoupon = root.querySelector('[data-sbp-co-coupon]');
   const coApplyBtn = root.querySelector('[data-sbp-co-apply]');
   const coCouponMsg = root.querySelector('[data-sbp-co-coupon-msg]');
@@ -1044,6 +1082,15 @@
     const tok = pkgAuth.token || getStoredClientToken();
     return { Accept: 'application/json', ...(tok ? { 'X-Client-Session': tok } : {}), ...extra };
   }
+  function syncCustomerFieldsVisibility() {
+    const signedIn = Boolean(pkgAuth.authenticated && pkgAuth.client);
+    if (coGuestFields) coGuestFields.hidden = signedIn;
+    if (signedIn && pkgAuth.client) {
+      if (pkgAuth.client.name) coName.value = pkgAuth.client.name;
+      if (pkgAuth.client.email) coEmail.value = pkgAuth.client.email;
+      if (pkgAuth.client.phone) coPhone.value = pkgAuth.client.phone;
+    }
+  }
   function renderPkgAuthBar() {
     if (!pkgAuthBar) return;
     if (pkgAuth.authenticated && pkgAuth.client) {
@@ -1055,12 +1102,14 @@
         pkgAuth.authenticated = false;
         pkgAuth.client = null;
         renderPkgAuthBar();
+        syncCustomerFieldsVisibility();
         fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
       });
     } else {
       pkgAuthBar.hidden = true;
       pkgAuthBar.innerHTML = '';
     }
+    syncCustomerFieldsVisibility();
   }
   function showPkgAuthAlert(type, msg) {
     if (!msg) { pkgAuthAlert.hidden = true; pkgAuthAlert.textContent = ''; return; }
@@ -1224,6 +1273,42 @@
     return '';
   }
 
+  function formatCurrencyExact(amount, currency) {
+    const num = Number(amount);
+    const safe = Number.isFinite(num) && num >= 0 ? num : 0;
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency: (currency || 'USD').toUpperCase(),
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      }).format(safe);
+    } catch {
+      return `${(currency || 'USD').toUpperCase()} ${safe.toFixed(2)}`;
+    }
+  }
+
+  function formatDisplayDate(isoStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoStr || ''))) return String(isoStr || '');
+    const [y, m, d] = isoStr.split('-');
+    return `${m}.${d}.${y}`;
+  }
+
+  function formatStoreDateTime(dateObj) {
+    try {
+      const opts = {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: 'numeric', minute: '2-digit', hour12: true,
+        ...(storeTimezone ? { timeZone: storeTimezone } : {})
+      };
+      const parts = new Intl.DateTimeFormat('en-US', opts).formatToParts(dateObj);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+      return `${get('month')}.${get('day')}.${get('year')} ${get('hour')}:${get('minute')} ${get('dayPeriod')}`;
+    } catch {
+      return dateObj.toLocaleString();
+    }
+  }
+
   function renderCheckoutModal() {
     const pkg = coState.pkg;
     if (!pkg) return;
@@ -1232,20 +1317,67 @@
     const disc = coState.appliedCoupon ? Number(coState.appliedCoupon.discountAmount || 0) : 0;
     const finalAmt = Math.max(0, Number((base + tax - disc).toFixed(2)));
     const expiry = calcExpiryIso(coState.startDate, pkg.duration, pkg.durationType);
-    const included = Array.isArray(pkg._includedServices) ? pkg._includedServices : [];
+    const currency = pkg._currency || 'USD';
 
-    coPkgName.textContent = pkg.name;
-    coLines.innerHTML = [
-      `<div class="sbp-co-line"><span>Duration:</span><span>${escapeHtml(pkg._validity || '-')}</span></div>`,
-      `<div class="sbp-co-line"><span>Start Date:</span><span>${escapeHtml(coState.startDate)}</span></div>`,
-      `<div class="sbp-co-line"><span>Valid Through:</span><span>${escapeHtml(expiry)}</span></div>`,
-      ...included.map((s) => `<div class="sbp-co-line"><span>${escapeHtml(s.name)}:</span><span>${escapeHtml(s.qty)} session(s)</span></div>`),
-      `<div class="sbp-co-line"><span>Price:</span><span>${escapeHtml(formatPrice(base, pkg._currency, pkg._hasValidPrice))}</span></div>`,
-      tax > 0 ? `<div class="sbp-co-line"><span>Tax:</span><span>${escapeHtml(formatPrice(tax, pkg._currency, true))}</span></div>` : '',
-      disc > 0 ? `<div class="sbp-co-line"><span>Coupon (${escapeHtml(coState.appliedCoupon.code)}):</span><span style="color:#20521a;">-${escapeHtml(formatPrice(disc, pkg._currency, true))}</span></div>` : ''
-    ].join('');
+    const orderNow = coState.orderOpenedAt || new Date();
+    const dateHtmlParts = [`<div>Date: <strong>${escapeHtml(formatStoreDateTime(orderNow))}</strong></div>`];
+    if (paymentTimeoutMinutes && Number(paymentTimeoutMinutes) > 0) {
+      const dueDt = new Date(orderNow.getTime() + Number(paymentTimeoutMinutes) * 60 * 1000);
+      dateHtmlParts.push(`<div>Due date: <strong>${escapeHtml(formatStoreDateTime(dueDt))}</strong></div>`);
+    }
+    if (coDatesEl) coDatesEl.innerHTML = dateHtmlParts.join('');
 
-    coTotal.textContent = formatPrice(finalAmt, pkg._currency, pkg._hasValidPrice);
+    coPkgName.textContent = 'Order summary';
+    const hasDisc = disc > 0;
+    const priceFmt = formatCurrencyExact(base, currency);
+    const taxFmt = formatCurrencyExact(tax, currency);
+    const discFmt = formatCurrencyExact(disc, currency);
+    const amtFmt = formatCurrencyExact(finalAmt, currency);
+    const validityRange = `${formatDisplayDate(coState.startDate)} – ${formatDisplayDate(expiry)}`;
+
+    coLines.innerHTML = `
+      <table class="sbp-os-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th class="num">Price</th>
+            ${hasDisc ? '<th class="num">Discount</th>' : ''}
+            <th class="num">Tax</th>
+            <th class="num">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <div class="sbp-os-item-name">1 &times; ${escapeHtml(pkg.name)}</div>
+              <div class="sbp-os-item-sub">${escapeHtml(validityRange)}${pkg._validity ? ` (${escapeHtml(pkg._validity)})` : ''}</div>
+            </td>
+            <td class="num">${escapeHtml(priceFmt)}</td>
+            ${hasDisc ? `<td class="num">${escapeHtml(discFmt)}</td>` : ''}
+            <td class="num">${escapeHtml(taxFmt)}</td>
+            <td class="num"><strong>${escapeHtml(amtFmt)}</strong></td>
+          </tr>
+        </tbody>
+      </table>
+      ${coState.appliedCoupon ? `<div class="sbp-os-coupon-pill"><span>${escapeHtml(coState.appliedCoupon.title || coState.appliedCoupon.code)} (${escapeHtml(coState.appliedCoupon.code)})</span><button type="button" aria-label="Remove coupon" data-sbp-rm-coupon>&times;</button></div>` : ''}
+    `;
+    const rmCpnBtn = coLines.querySelector('[data-sbp-rm-coupon]');
+    if (rmCpnBtn) {
+      rmCpnBtn.addEventListener('click', () => {
+        coState.appliedCoupon = null;
+        coCoupon.value = '';
+        coCouponMsg.hidden = true;
+        coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        renderCheckoutModal();
+      });
+    }
+
+    if (coDiscRow && coDiscVal) {
+      coDiscRow.hidden = !hasDisc;
+      coDiscVal.textContent = discFmt;
+    }
+    coTotal.textContent = amtFmt;
+    syncCustomerFieldsVisibility();
 
     const stripeOk = Boolean(paymentProviders?.stripe?.configured);
     const paypalOk = Boolean(paymentProviders?.paypal?.configured);
@@ -1297,6 +1429,7 @@
     closePopup();
     coState.pkg = pkg;
     coState.startDate = (chosenDate && /^\d{4}-\d{2}-\d{2}$/.test(chosenDate)) ? chosenDate : defaultStartDate;
+    coState.orderOpenedAt = new Date();
     coState.appliedCoupon = null;
     coState.isSubmitting = false;
     coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1304,15 +1437,14 @@
     coAlert.hidden = true;
     coBody.hidden = false;
     coConfirm.hidden = true;
-    coName.value = coName.value || root.dataset.prefillName || '';
-    coEmail.value = coEmail.value || root.dataset.prefillEmail || '';
-    coPhone.value = coPhone.value || root.dataset.prefillPhone || '';
-    coStart.min = defaultStartDate;
-    coStart.value = coState.startDate;
+    coName.value = (pkgAuth.authenticated && pkgAuth.client?.name) || coName.value || root.dataset.prefillName || '';
+    coEmail.value = (pkgAuth.authenticated && pkgAuth.client?.email) || coEmail.value || root.dataset.prefillEmail || '';
+    coPhone.value = (pkgAuth.authenticated && pkgAuth.client?.phone) || coPhone.value || root.dataset.prefillPhone || '';
     coCoupon.value = '';
     coCouponMsg.hidden = true;
     if (coSubmitIcon) coSubmitIcon.innerHTML = defaultCoIconHtml;
 
+    syncCustomerFieldsVisibility();
     renderCheckoutModal();
     coOverlay.classList.add('active');
     document.body.style.overflow = 'hidden';
@@ -1325,11 +1457,6 @@
 
   root.querySelector('[data-sbp-co-close]').addEventListener('click', closeCheckoutModal);
   coOverlay.addEventListener('click', (e) => { if (e.target === coOverlay) closeCheckoutModal(); });
-  coStart.addEventListener('change', () => {
-    coState.startDate = coStart.value || defaultStartDate;
-    coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-    renderCheckoutModal();
-  });
 
   coApplyBtn.addEventListener('click', async () => {
     const code = coCoupon.value.trim();
@@ -1404,8 +1531,10 @@
       try {
         window.sessionStorage.setItem(PKG_DRAFT_KEY, JSON.stringify({
           ts: Date.now(), autoResume: true, packageId: String(coState.pkg.id),
-          startDate: coStart.value || defaultStartDate, name: coName.value.trim(),
-          email: coEmail.value.trim(), phone: coPhone.value.trim(),
+          startDate: coState.startDate || defaultStartDate,
+          name: (pkgAuth.client?.name || coName.value || '').trim(),
+          email: (pkgAuth.client?.email || coEmail.value || '').trim(),
+          phone: (pkgAuth.client?.phone || coPhone.value || '').trim(),
           appliedCoupon: coState.appliedCoupon, selectedGateway: coState.selectedGateway, idempotencyKey: coState.idempotencyKey
         }));
       } catch {}
@@ -1464,10 +1593,10 @@
   async function executePackageCheckout() {
     if (coState.isSubmitting || !coState.pkg) return;
     coAlert.hidden = true;
-    const name = coName.value.trim();
-    const email = coEmail.value.trim();
-    const phone = coPhone.value.trim();
-    const startDate = coStart.value || defaultStartDate;
+    const name = (pkgAuth.authenticated && pkgAuth.client?.name ? pkgAuth.client.name : coName.value).trim();
+    const email = (pkgAuth.authenticated && pkgAuth.client?.email ? pkgAuth.client.email : coEmail.value).trim();
+    const phone = (pkgAuth.authenticated && pkgAuth.client?.phone ? pkgAuth.client.phone : coPhone.value).trim();
+    const startDate = coState.startDate || defaultStartDate;
 
     if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       coAlert.textContent = 'Please enter your full name and a valid email address.';
@@ -1537,18 +1666,18 @@
   coSubmit.addEventListener('click', async () => {
     if (coState.isSubmitting || !coState.pkg) return;
     coAlert.hidden = true;
-    const name = coName.value.trim();
-    const email = coEmail.value.trim();
-    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      coAlert.textContent = 'Please enter your full name and a valid email address.';
-      coAlert.hidden = false;
-      return;
-    }
     if (!pkgAuth.checked || !pkgAuth.authenticated) {
       await refreshPkgClientSession();
     }
     if (!pkgAuth.authenticated) {
       openPkgAuthModal();
+      return;
+    }
+    const name = (pkgAuth.client?.name || coName.value || '').trim();
+    const email = (pkgAuth.client?.email || coEmail.value || '').trim();
+    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      coAlert.textContent = 'Please enter your full name and a valid email address.';
+      coAlert.hidden = false;
       return;
     }
     await executePackageCheckout();
@@ -1753,6 +1882,10 @@
 
       if (json.paymentProviders) {
         paymentProviders = json.paymentProviders;
+      }
+      if (json.timezone) storeTimezone = String(json.timezone).trim();
+      if (json.paymentTimeoutMinutes !== undefined && json.paymentTimeoutMinutes !== null) {
+        paymentTimeoutMinutes = Number(json.paymentTimeoutMinutes);
       }
 
       const now = new Date();

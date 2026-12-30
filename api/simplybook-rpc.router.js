@@ -945,11 +945,26 @@ function getTodayDateInTimezone(timezone) {
     return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
 }
 
+function parsePaymentTimeoutMinutes(rawVal) {
+    if (rawVal === null || rawVal === undefined) return null;
+    const str = String(rawVal).trim();
+    if (!str) return null;
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    // SimplyBook stores payment_timeout in seconds (e.g. 600 = 10 min) or minutes depending on plugin version
+    if (num >= 180 || (num >= 60 && num % 60 === 0)) {
+        return Math.max(1, Math.round(num / 60));
+    }
+    return Math.round(num);
+}
+
 async function fetchCompanyDetails(storeConfig) {
     const companyLogin = storeConfig?.simplybookCompanyLogin || '';
-    const [infoRes, tzParamRes] = await Promise.allSettled([
+    const [infoRes, tzParamRes, timeoutRes, invoiceTimeoutRes] = await Promise.allSettled([
         callSimplyBook(storeConfig, 'getCompanyInfo', [], true),
-        callSimplyBook(storeConfig, 'getCompanyParam', ['company_timezone'], true)
+        callSimplyBook(storeConfig, 'getCompanyParam', ['company_timezone'], true),
+        callSimplyBook(storeConfig, 'getCompanyParam', ['payment_timeout'], true),
+        callSimplyBook(storeConfig, 'getCompanyParam', ['invoice_timeout'], true)
     ]);
 
     const info = infoRes.status === 'fulfilled' && infoRes.value && typeof infoRes.value === 'object'
@@ -967,11 +982,18 @@ async function fetchCompanyDetails(storeConfig) {
         ''
     ).trim() || null;
 
+    const paymentTimeoutMinutes =
+        parsePaymentTimeoutMinutes(timeoutRes.status === 'fulfilled' ? timeoutRes.value : null) ||
+        parsePaymentTimeoutMinutes(invoiceTimeoutRes.status === 'fulfilled' ? invoiceTimeoutRes.value : null) ||
+        parsePaymentTimeoutMinutes(info.payment_timeout ?? info.invoice_timeout ?? null);
+
     return {
         companyLogin,
         companyName: info.name || info.company_name || companyLogin || null,
         timezone,
         currentDate: getTodayDateInTimezone(timezone),
+        serverTimestamp: new Date().toISOString(),
+        paymentTimeoutMinutes,
         portalUrl: companyLogin ? `https://${companyLogin}.simplybook.me/v2/` : null
     };
 }
@@ -1279,7 +1301,7 @@ router.post('/book', async (req, res) => {
                 bookingCode: bookingResult.code || String(bookingResult.id),
                 error: cancelled
                     ? `Payment could not be initialized (${paymentErr.message}). The temporary reservation was cancelled so you can safely try again.`
-                    : `Payment could not be initialized (${paymentErr.message}), and the pending booking (#${bookingRef}) could not be automatically cancelled. Please contact support before retrying.`
+                    : `Payment could not be initialized (${paymentErr.message}). The pending reservation (#${bookingRef}) could not be immediately cancelled via API and will auto-expire according to SimplyBook's unpaid payment timeout. Please wait or contact support before retrying.`
             });
         }
 
