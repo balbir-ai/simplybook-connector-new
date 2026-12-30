@@ -737,8 +737,9 @@
     background: #FEF8F1; border: 1px solid #D3A670; border-radius: 22px; padding: 26px 28px;
     box-shadow: 0 24px 64px rgba(0,0,0,0.28); color: #423430;
   }
-  #sb-pkg-{{ sid }} .sbp-auth-grid { display: grid; grid-template-columns: 1fr 1px 1.15fr; gap: 22px; align-items: start; }
-  #sb-pkg-{{ sid }} .sbp-auth-div { width: 1px; background: #e5d2ba; align-self: stretch; }
+  #sb-pkg-{{ sid }} .sbp-auth-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 24px; align-items: start; }
+  #sb-pkg-{{ sid }} .sbp-auth-col { min-width: 0; }
+  #sb-pkg-{{ sid }} .sbp-auth-col + .sbp-auth-col { border-left: 1px solid #e5d2ba; padding-left: 24px; }
   #sb-pkg-{{ sid }} .sbp-auth-col h4 { margin: 0 0 12px; font-size: 17px; font-weight: 700; color: #423430; }
   #sb-pkg-{{ sid }} .sbp-pw-wrap { position: relative; }
   #sb-pkg-{{ sid }} .sbp-pw-wrap input { padding-right: 38px; }
@@ -762,8 +763,8 @@
   #sb-pkg-{{ sid }} .sbp-auth-btn:disabled { opacity: 0.6; cursor: not-allowed; }
   @media (max-width: 780px) {
     #sb-pkg-{{ sid }} .sbp-auth-modal { padding: 20px 16px; border-radius: 16px; }
-    #sb-pkg-{{ sid }} .sbp-auth-grid { grid-template-columns: 1fr; gap: 16px; }
-    #sb-pkg-{{ sid }} .sbp-auth-div { width: 100%; height: 1px; }
+    #sb-pkg-{{ sid }} .sbp-auth-grid { grid-template-columns: 1fr; gap: 18px; }
+    #sb-pkg-{{ sid }} .sbp-auth-col + .sbp-auth-col { border-left: 0; padding-left: 0; border-top: 1px solid #e5d2ba; padding-top: 18px; }
   }
 </style>
 
@@ -893,20 +894,6 @@
           </div>
 
           <div>
-            <div data-sbp-guest-fields>
-              <div class="sbp-co-field">
-                <label for="sbp-name-{{ sid }}">Full Name *</label>
-                <input id="sbp-name-{{ sid }}" type="text" class="sbp-co-input" placeholder="Enter your full name" data-sbp-co-name />
-              </div>
-              <div class="sbp-co-field">
-                <label for="sbp-email-{{ sid }}">Email Address *</label>
-                <input id="sbp-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="Enter your email address" data-sbp-co-email />
-              </div>
-              <div class="sbp-co-field">
-                <label for="sbp-phone-{{ sid }}">Phone Number</label>
-                <input id="sbp-phone-{{ sid }}" type="tel" class="sbp-co-input" placeholder="Enter your phone number" data-sbp-co-phone />
-              </div>
-            </div>
             <div class="sbp-co-field">
               <label for="sbp-coupon-{{ sid }}">Have a voucher / coupon code?</label>
               <div class="sbp-co-promo-row">
@@ -967,7 +954,6 @@
             <button type="submit" class="sbp-auth-btn" data-sbp-li-submit>Sign in and continue</button>
           </form>
         </div>
-        <div class="sbp-auth-div" aria-hidden="true"></div>
         <div class="sbp-auth-col">
           <h4>New clients: please sign up here</h4>
           <form data-sbp-signup-form novalidate>
@@ -1044,10 +1030,6 @@
   const coDiscRow = root.querySelector('[data-sbp-co-disc-row]');
   const coDiscVal = root.querySelector('[data-sbp-co-disc-val]');
   const coTotal = root.querySelector('[data-sbp-co-total]');
-  const coGuestFields = root.querySelector('[data-sbp-guest-fields]');
-  const coName = root.querySelector('[data-sbp-co-name]');
-  const coEmail = root.querySelector('[data-sbp-co-email]');
-  const coPhone = root.querySelector('[data-sbp-co-phone]');
   const coCoupon = root.querySelector('[data-sbp-co-coupon]');
   const coApplyBtn = root.querySelector('[data-sbp-co-apply]');
   const coCouponMsg = root.querySelector('[data-sbp-co-coupon-msg]');
@@ -1065,10 +1047,14 @@
 
   const CLIENT_TOKEN_KEY = 'sb_client_session_token';
   const PKG_DRAFT_KEY = 'sb_pkg_pending_state_v1';
-  const pkgAuth = { checked: false, authenticated: false, companyName: '', client: null, token: '' };
+  const pkgAuth = { checked: false, authenticated: false, hasPublicV2Session: false, publicV2Error: null, companyName: '', client: null, token: '' };
 
   function getStoredClientToken() {
     try { return window.localStorage.getItem(CLIENT_TOKEN_KEY) || window.sessionStorage.getItem(CLIENT_TOKEN_KEY) || ''; } catch { return pkgAuth.token || ''; }
+  }
+  pkgAuth.token = getStoredClientToken();
+  function getActiveClientToken() {
+    return pkgAuth.token || getStoredClientToken() || '';
   }
   function saveClientToken(token, rememberMe) {
     pkgAuth.token = token || '';
@@ -1079,17 +1065,13 @@
     } catch {}
   }
   function pkgAuthHeaders(extra = {}) {
-    const tok = pkgAuth.token || getStoredClientToken();
+    const tok = getActiveClientToken();
     return { Accept: 'application/json', ...(tok ? { 'X-Client-Session': tok } : {}), ...extra };
   }
-  function syncCustomerFieldsVisibility() {
-    const signedIn = Boolean(pkgAuth.authenticated && pkgAuth.client);
-    if (coGuestFields) coGuestFields.hidden = signedIn;
-    if (signedIn && pkgAuth.client) {
-      if (pkgAuth.client.name) coName.value = pkgAuth.client.name;
-      if (pkgAuth.client.email) coEmail.value = pkgAuth.client.email;
-      if (pkgAuth.client.phone) coPhone.value = pkgAuth.client.phone;
-    }
+  function withClientTokenQuery(url) {
+    const tok = getActiveClientToken();
+    if (!tok) return url;
+    return `${url}${url.includes('?') ? '&' : '?'}clientSessionToken=${encodeURIComponent(tok)}`;
   }
   function renderPkgAuthBar() {
     if (!pkgAuthBar) return;
@@ -1100,16 +1082,18 @@
       if (b) b.addEventListener('click', () => {
         saveClientToken('', false);
         pkgAuth.authenticated = false;
+        pkgAuth.hasPublicV2Session = false;
+        pkgAuth.publicV2Error = null;
         pkgAuth.client = null;
         renderPkgAuthBar();
-        syncCustomerFieldsVisibility();
         fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
       });
     } else {
-      pkgAuthBar.hidden = true;
-      pkgAuthBar.innerHTML = '';
+      pkgAuthBar.innerHTML = `<span>Sign in or create an account to continue</span><button type="button" style="color:#423430;" data-sbp-signin-link>Sign in</button>`;
+      pkgAuthBar.hidden = false;
+      const si = pkgAuthBar.querySelector('[data-sbp-signin-link]');
+      if (si) si.addEventListener('click', () => openPkgAuthModal(false));
     }
-    syncCustomerFieldsVisibility();
   }
   function showPkgAuthAlert(type, msg) {
     if (!msg) { pkgAuthAlert.hidden = true; pkgAuthAlert.textContent = ''; return; }
@@ -1121,11 +1105,13 @@
   }
   async function refreshPkgClientSession() {
     try {
-      const res = await fetch(`${proxyBase}/client/session`, { headers: pkgAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
+      const res = await fetch(withClientTokenQuery(`${proxyBase}/client/session`), { headers: pkgAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
       const json = await parseJsonSafely(res);
       if (json && json.success) {
         pkgAuth.checked = true;
         pkgAuth.authenticated = Boolean(json.authenticated && json.client);
+        pkgAuth.hasPublicV2Session = Boolean(json.hasPublicV2Session);
+        pkgAuth.publicV2Error = json.publicV2Error || null;
         pkgAuth.companyName = json.companyName || '';
         pkgAuth.client = json.client || null;
         if (!pkgAuth.authenticated) saveClientToken('', false);
@@ -1135,16 +1121,17 @@
     } catch {}
     return pkgAuth;
   }
-  function openPkgAuthModal() {
+  function openPkgAuthModal(autoContinue = true) {
+    pkgAuth.continueAfterAuth = Boolean(autoContinue);
     showPkgAuthAlert(null, '');
     const liEm = root.querySelector('[data-sbp-li-email]');
     const suNm = root.querySelector('[data-sbp-su-name]');
     const suEm = root.querySelector('[data-sbp-su-email]');
     const suPh = root.querySelector('[data-sbp-su-phone]');
-    if (liEm && !liEm.value && coEmail.value) liEm.value = coEmail.value.trim();
-    if (suNm && !suNm.value && coName.value) suNm.value = coName.value.trim();
-    if (suEm && !suEm.value && coEmail.value) suEm.value = coEmail.value.trim();
-    if (suPh && !suPh.value && coPhone.value) suPh.value = coPhone.value.trim();
+    if (liEm && !liEm.value && root.dataset.prefillEmail) liEm.value = root.dataset.prefillEmail.trim();
+    if (suNm && !suNm.value && root.dataset.prefillName) suNm.value = root.dataset.prefillName.trim();
+    if (suEm && !suEm.value && root.dataset.prefillEmail) suEm.value = root.dataset.prefillEmail.trim();
+    if (suPh && !suPh.value && root.dataset.prefillPhone) suPh.value = root.dataset.prefillPhone.trim();
     pkgAuthOverlay.classList.add('active');
   }
   function closePkgAuthModal() {
@@ -1377,7 +1364,7 @@
       coDiscVal.textContent = discFmt;
     }
     coTotal.textContent = amtFmt;
-    syncCustomerFieldsVisibility();
+    renderPkgAuthBar();
 
     const stripeOk = Boolean(paymentProviders?.stripe?.configured);
     const paypalOk = Boolean(paymentProviders?.paypal?.configured);
@@ -1437,17 +1424,14 @@
     coAlert.hidden = true;
     coBody.hidden = false;
     coConfirm.hidden = true;
-    coName.value = (pkgAuth.authenticated && pkgAuth.client?.name) || coName.value || root.dataset.prefillName || '';
-    coEmail.value = (pkgAuth.authenticated && pkgAuth.client?.email) || coEmail.value || root.dataset.prefillEmail || '';
-    coPhone.value = (pkgAuth.authenticated && pkgAuth.client?.phone) || coPhone.value || root.dataset.prefillPhone || '';
     coCoupon.value = '';
     coCouponMsg.hidden = true;
     if (coSubmitIcon) coSubmitIcon.innerHTML = defaultCoIconHtml;
 
-    syncCustomerFieldsVisibility();
     renderCheckoutModal();
     coOverlay.classList.add('active');
     document.body.style.overflow = 'hidden';
+    if (!pkgAuth.checked) refreshPkgClientSession();
   }
 
   function closeCheckoutModal() {
@@ -1500,7 +1484,7 @@
     const box = root.querySelector('[data-sbp-remind-box]');
     box.hidden = !box.hidden;
     const rem = root.querySelector('[data-sbp-rem-email]');
-    if (!box.hidden && rem && !rem.value) rem.value = root.querySelector('[data-sbp-li-email]').value.trim() || coEmail.value.trim();
+    if (!box.hidden && rem && !rem.value) rem.value = root.querySelector('[data-sbp-li-email]').value.trim() || pkgAuth.client?.email || root.dataset.prefillEmail || '';
   });
   root.querySelector('[data-sbp-rem-submit]').addEventListener('click', async () => {
     const btn = root.querySelector('[data-sbp-rem-submit]');
@@ -1520,21 +1504,17 @@
     if (json.clientSessionToken) saveClientToken(json.clientSessionToken, rememberMe);
     pkgAuth.checked = true;
     pkgAuth.authenticated = true;
+    pkgAuth.hasPublicV2Session = Boolean(json.hasPublicV2Session);
+    pkgAuth.publicV2Error = json.publicV2Error || null;
     pkgAuth.client = json.client || null;
-    if (json.client) {
-      if (!coName.value && json.client.name) coName.value = json.client.name;
-      if (!coEmail.value && json.client.email) coEmail.value = json.client.email;
-      if (!coPhone.value && json.client.phone) coPhone.value = json.client.phone;
-    }
     renderPkgAuthBar();
+    const shouldContinue = pkgAuth.continueAfterAuth !== false;
+    pkgAuth.continueAfterAuth = true;
     if (json.shopifyCustomer?.multipassUrl && coState.pkg) {
       try {
         window.sessionStorage.setItem(PKG_DRAFT_KEY, JSON.stringify({
-          ts: Date.now(), autoResume: true, packageId: String(coState.pkg.id),
+          ts: Date.now(), autoResume: shouldContinue, packageId: String(coState.pkg.id),
           startDate: coState.startDate || defaultStartDate,
-          name: (pkgAuth.client?.name || coName.value || '').trim(),
-          email: (pkgAuth.client?.email || coEmail.value || '').trim(),
-          phone: (pkgAuth.client?.phone || coPhone.value || '').trim(),
           appliedCoupon: coState.appliedCoupon, selectedGateway: coState.selectedGateway, idempotencyKey: coState.idempotencyKey
         }));
       } catch {}
@@ -1542,7 +1522,9 @@
       return;
     }
     closePkgAuthModal();
-    await executePackageCheckout();
+    if (shouldContinue) {
+      await executePackageCheckout({ retriedAfterAuth: true });
+    }
   }
 
   pkgSigninForm.addEventListener('submit', async (e) => {
@@ -1590,19 +1572,18 @@
     finally { btn.disabled = false; btn.textContent = 'Sign up and continue'; }
   });
 
-  async function executePackageCheckout() {
+  async function executePackageCheckout(opts = {}) {
     if (coState.isSubmitting || !coState.pkg) return;
     coAlert.hidden = true;
-    const name = (pkgAuth.authenticated && pkgAuth.client?.name ? pkgAuth.client.name : coName.value).trim();
-    const email = (pkgAuth.authenticated && pkgAuth.client?.email ? pkgAuth.client.email : coEmail.value).trim();
-    const phone = (pkgAuth.authenticated && pkgAuth.client?.phone ? pkgAuth.client.phone : coPhone.value).trim();
-    const startDate = coState.startDate || defaultStartDate;
-
-    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      coAlert.textContent = 'Please enter your full name and a valid email address.';
-      coAlert.hidden = false;
+    const client = pkgAuth.authenticated && pkgAuth.client ? pkgAuth.client : null;
+    if (!client || !client.email) {
+      openPkgAuthModal(true);
       return;
     }
+    const name = String(client.name || client.email).trim();
+    const email = String(client.email).trim();
+    const phone = String(client.phone || '').trim();
+    const startDate = coState.startDate || defaultStartDate;
 
     coState.isSubmitting = true;
     coSubmit.disabled = true;
@@ -1612,6 +1593,7 @@
 
     let redirecting = false;
     try {
+      const activeTok = getActiveClientToken();
       const res = await fetch(`${proxyBase}/packages/checkout`, {
         method: 'POST',
         cache: 'no-store',
@@ -1623,18 +1605,26 @@
           couponCode: coState.appliedCoupon ? coState.appliedCoupon.code : '',
           paymentProvider: gw,
           idempotencyKey: coState.idempotencyKey,
+          ...(activeTok ? { clientSessionToken: activeTok } : {}),
           customer: { name, email, phone }
         })
       });
       const json = await parseJsonSafely(res);
-      if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth)) {
-        savePkgClientToken('', false);
-        pkgAuth.authenticated = false;
-        pkgAuth.client = null;
-        renderPkgAuthBar();
-        syncCustomerFieldsVisibility();
-        openPkgAuthModal(true);
-        return;
+      if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || json.requireClientAuth)) {
+        if (!opts.retriedAfterAuth) {
+          saveClientToken('', false);
+          pkgAuth.authenticated = false;
+          pkgAuth.hasPublicV2Session = false;
+          pkgAuth.publicV2Error = null;
+          pkgAuth.client = null;
+          renderPkgAuthBar();
+          openPkgAuthModal(true);
+          if (json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' && json.error) {
+            showPkgAuthAlert('err', json.error);
+          }
+          return;
+        }
+        throw new Error(json.error || 'Your session could not be verified. Please sign out and sign in again.');
       }
       if (!json || !res.ok || !json.success) {
         throw new Error((json && json.error) || 'Unable to start package checkout right now. Please try again.');
@@ -1679,14 +1669,7 @@
       await refreshPkgClientSession();
     }
     if (!pkgAuth.authenticated) {
-      openPkgAuthModal();
-      return;
-    }
-    const name = (pkgAuth.client?.name || coName.value || '').trim();
-    const email = (pkgAuth.client?.email || coEmail.value || '').trim();
-    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      coAlert.textContent = 'Please enter your full name and a valid email address.';
-      coAlert.hidden = false;
+      openPkgAuthModal(true);
       return;
     }
     await executePackageCheckout();
@@ -1920,9 +1903,6 @@
             const matchedPkg = packagesList.find((p) => String(p.id) === String(draft.packageId));
             if (matchedPkg) {
               openCheckoutModal(matchedPkg, draft.startDate || defaultStartDate);
-              if (draft.name) coName.value = draft.name;
-              if (draft.email) coEmail.value = draft.email;
-              if (draft.phone) coPhone.value = draft.phone;
               if (draft.appliedCoupon) {
                 coState.appliedCoupon = draft.appliedCoupon;
                 coCoupon.value = draft.appliedCoupon.code || '';

@@ -1038,11 +1038,15 @@
   #sb-book-{{ sid }} .sbb-auth-alert.ok { background: #eef7eb; border: 1px solid #96c788; color: #20521a; }
   #sb-book-{{ sid }} .sbb-auth-grid {
     display: grid;
-    grid-template-columns: 1fr 1px 1.15fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
     gap: 24px;
     align-items: start;
   }
-  #sb-book-{{ sid }} .sbb-auth-divider { width: 1px; background: #e5d2ba; align-self: stretch; }
+  #sb-book-{{ sid }} .sbb-auth-col { min-width: 0; }
+  #sb-book-{{ sid }} .sbb-auth-col + .sbb-auth-col {
+    border-left: 1px solid #e5d2ba;
+    padding-left: 24px;
+  }
   #sb-book-{{ sid }} .sbb-auth-col h3 { margin: 0 0 14px; font-size: 18px; font-weight: 700; color: var(--sbb-primary, #423430); }
   #sb-book-{{ sid }} .sbb-auth-field { margin-bottom: 12px; }
   #sb-book-{{ sid }} .sbb-auth-field label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 5px; color: var(--sbb-primary, #423430); }
@@ -1120,7 +1124,7 @@
   @media (max-width: 780px) {
     #sb-book-{{ sid }} .sbb-auth-modal { padding: 20px 16px; border-radius: 16px; }
     #sb-book-{{ sid }} .sbb-auth-grid { grid-template-columns: 1fr; gap: 18px; }
-    #sb-book-{{ sid }} .sbb-auth-divider { width: 100%; height: 1px; }
+    #sb-book-{{ sid }} .sbb-auth-col + .sbb-auth-col { border-left: 0; padding-left: 0; border-top: 1px solid #e5d2ba; padding-top: 18px; }
   }
 
   @media (max-width: 820px) {
@@ -1419,8 +1423,6 @@
           </form>
         </div>
 
-        <div class="sbb-auth-divider" aria-hidden="true"></div>
-
         <div class="sbb-auth-col">
           <h3>New clients: please sign up here</h3>
           <form data-sbb-signup-form novalidate>
@@ -1611,6 +1613,10 @@
       return window.localStorage.getItem(CLIENT_TOKEN_STORAGE_KEY) || window.sessionStorage.getItem(CLIENT_TOKEN_STORAGE_KEY) || '';
     } catch { return state.clientAuth.token || ''; }
   }
+  state.clientAuth.token = getStoredClientToken();
+  function getActiveClientToken() {
+    return state.clientAuth.token || getStoredClientToken() || '';
+  }
   function saveClientToken(token, rememberMe) {
     state.clientAuth.token = token || '';
     try {
@@ -1622,12 +1628,17 @@
     } catch {}
   }
   function clientAuthHeaders(extra = {}) {
-    const tok = state.clientAuth.token || getStoredClientToken();
+    const tok = getActiveClientToken();
     return {
       Accept: 'application/json',
       ...(tok ? { 'X-Client-Session': tok } : {}),
       ...extra
     };
+  }
+  function withClientTokenQuery(url) {
+    const tok = getActiveClientToken();
+    if (!tok) return url;
+    return `${url}${url.includes('?') ? '&' : '?'}clientSessionToken=${encodeURIComponent(tok)}`;
   }
   function renderAuthBar() {
     if (!authBarEl) return;
@@ -1679,7 +1690,7 @@
   }
   async function refreshClientSession() {
     try {
-      const res = await fetch(`${proxyBase}/client/session`, {
+      const res = await fetch(withClientTokenQuery(`${proxyBase}/client/session`), {
         headers: clientAuthHeaders(),
         credentials: 'same-origin',
         cache: 'no-store'
@@ -2851,7 +2862,7 @@
     // If signed in while redeeming a package link, re-verify live native SimplyBook credits immediately!
     if (state.packageRedemption?.token) {
       try {
-        const vRes = await fetch(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(state.packageRedemption.token)}`, {
+        const vRes = await fetch(withClientTokenQuery(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(state.packageRedemption.token)}`), {
           headers: clientAuthHeaders(),
           credentials: 'same-origin',
           cache: 'no-store'
@@ -2875,7 +2886,7 @@
 
     closeAuthModal();
     if (shouldContinue) {
-      await executeBookingPayment();
+      await executeBookingPayment({ retriedAfterAuth: true });
     }
   }
 
@@ -2982,9 +2993,10 @@
     });
   }
 
-  async function executeBookingPayment() {
+  async function executeBookingPayment(opts = {}) {
     if (state.isSubmitting) return;
     showAlert(null, '');
+    const activeTok = getActiveClientToken();
 
     if (state.packageRedemption) {
       if (!state.idempotencyKey) resetIdempotencyKey();
@@ -3004,19 +3016,23 @@
             time: state.selectedTime,
             clientData: state.clientData,
             additionalFields: state.additionalFields,
-            idempotencyKey: state.idempotencyKey
+            idempotencyKey: state.idempotencyKey,
+            ...(activeTok ? { clientSessionToken: activeTok } : {})
           })
         });
         const json = await parseJsonSafely(res, 'package-redeem');
         if (!json) throw new Error('Unable to connect to the booking service right now. Please try again shortly.');
-        if (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth) {
-          saveClientToken('', false);
-          state.clientAuth.authenticated = false;
-          state.clientAuth.client = null;
-          renderAuthBar();
-          setSubmitLoading(false, origText);
-          openAuthModal(true);
-          return;
+        if (json.code === 'CLIENT_AUTH_REQUIRED' || json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || json.requireClientAuth) {
+          if (!opts.retriedAfterAuth) {
+            saveClientToken('', false);
+            state.clientAuth.authenticated = false;
+            state.clientAuth.client = null;
+            renderAuthBar();
+            setSubmitLoading(false, origText);
+            openAuthModal(true);
+            return;
+          }
+          throw new Error(json.error || 'Your session could not be verified. Please sign out and sign in again.');
         }
         if (!res.ok || !json.success) {
           throw new Error(json.error || 'Could not confirm your package consultation.');
@@ -3078,7 +3094,8 @@
       additionalFields: state.additionalFields,
       couponCode: state.appliedPromo ? state.appliedPromo.code : '',
       paymentProvider: chosenProvider,
-      idempotencyKey: state.idempotencyKey
+      idempotencyKey: state.idempotencyKey,
+      ...(activeTok ? { clientSessionToken: activeTok } : {})
     };
 
     const origText = submitTextEl.textContent;
@@ -3101,14 +3118,17 @@
       if (!json) {
         throw new Error('Unable to connect to the payment service right now. Please try again shortly.');
       }
-      if (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth) {
-        saveClientToken('', false);
-        state.clientAuth.authenticated = false;
-        state.clientAuth.client = null;
-        renderAuthBar();
-        setSubmitLoading(false, origText);
-        openAuthModal(true);
-        return;
+      if (json.code === 'CLIENT_AUTH_REQUIRED' || json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || json.requireClientAuth) {
+        if (!opts.retriedAfterAuth) {
+          saveClientToken('', false);
+          state.clientAuth.authenticated = false;
+          state.clientAuth.client = null;
+          renderAuthBar();
+          setSubmitLoading(false, origText);
+          openAuthModal(true);
+          return;
+        }
+        throw new Error(json.error || 'Your session could not be verified. Please sign out and sign in again.');
       }
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Could not process your booking. Please try again.');
@@ -3210,7 +3230,7 @@
         fetch(`${proxyBase}/company-info`, { headers: { Accept: 'application/json' }, cache: 'no-store' }).catch(() => null),
         refreshClientSession().catch(() => null),
         pkgToken
-          ? fetch(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(pkgToken)}`, { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' }).catch(() => null)
+          ? fetch(withClientTokenQuery(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(pkgToken)}`), { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' }).catch(() => null)
           : Promise.resolve(null)
       ]);
 

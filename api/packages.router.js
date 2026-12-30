@@ -314,6 +314,44 @@ function createPackagesRouter(rpcDeps) {
         }
     });
 
+    function validateNativeV2ClientSession(clientSession, actionLabel = 'purchase a package') {
+        if (!clientSession?.clientId) {
+            return {
+                status: 401,
+                body: {
+                    success: false,
+                    code: 'CLIENT_AUTH_REQUIRED',
+                    requireClientAuth: true,
+                    error: `Please sign in or create an account to ${actionLabel}.`
+                }
+            };
+        }
+        if (!clientSession.publicV2Token) {
+            if (clientSession.publicV2Error) {
+                return {
+                    status: 503,
+                    body: {
+                        success: false,
+                        code: 'SIMPLYBOOK_PUBLIC_V2_UNAVAILABLE',
+                        requireClientAuth: false,
+                        publicV2Error: clientSession.publicV2Error,
+                        error: `Your account is signed in, but SimplyBook Public REST API v2 is not enabled or rejected the store API key (${clientSession.publicV2Error}). Please enable SimplyBook's "Smart widget" custom feature and verify your API Key in App Settings.`
+                    }
+                };
+            }
+            return {
+                status: 401,
+                body: {
+                    success: false,
+                    code: 'CLIENT_SESSION_UPGRADE_REQUIRED',
+                    requireClientAuth: true,
+                    error: `Your sign-in session needs to be refreshed to ${actionLabel}. Please sign in once more to continue.`
+                }
+            };
+        }
+        return null;
+    }
+
     // 3. Native Package Checkout
     // Creates a real SimplyBook invoice + adds package (+ optional coupon) via Public REST API v2,
     // then redirects directly to Stripe / PayPal Checkout. After verified payment, activates natively
@@ -328,13 +366,9 @@ function createPackagesRouter(rpcDeps) {
             const clientSession = readClientSession(req, shop);
 
             // Require authenticated SimplyBook Public v2 client session so invoice belongs to verified client
-            if (!clientSession?.clientId || !clientSession?.publicV2Token) {
-                return res.status(401).json({
-                    success: false,
-                    code: 'CLIENT_AUTH_REQUIRED',
-                    requireClientAuth: true,
-                    error: 'Please sign in or create an account to purchase a package.'
-                });
+            const authRejection = validateNativeV2ClientSession(clientSession, 'purchase a package');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
             }
 
             // Fail fast BEFORE charging if SimplyBook Admin REST v2 credentials aren't configured yet
@@ -702,6 +736,17 @@ function createPackagesRouter(rpcDeps) {
                 ? `${localPart.slice(0, 2)}***@${domainPart}`
                 : '***';
 
+            // If package owner is signed in via JSON-RPC, but SimplyBook Public REST API v2 is unavailable
+            if (clientSession?.clientId && !clientSession?.publicV2Token && clientSession?.publicV2Error) {
+                return res.status(503).json({
+                    success: false,
+                    code: 'SIMPLYBOOK_PUBLIC_V2_UNAVAILABLE',
+                    requireClientAuth: false,
+                    publicV2Error: clientSession.publicV2Error,
+                    error: `Your account is signed in, but SimplyBook Public REST API v2 is unavailable (${clientSession.publicV2Error}). Please enable SimplyBook's "Smart widget" custom feature and verify your API Key in App Settings.`
+                });
+            }
+
             // If package owner hasn't signed in on this browser yet, prompt Sign In before checking native SimplyBook credits
             if (!clientSession?.clientId || !clientSession?.publicV2Token) {
                 return res.json({
@@ -855,13 +900,9 @@ function createPackagesRouter(rpcDeps) {
                 });
             }
 
-            if (!clientSession?.clientId || !clientSession?.publicV2Token) {
-                return res.status(401).json({
-                    success: false,
-                    code: 'CLIENT_AUTH_REQUIRED',
-                    requireClientAuth: true,
-                    error: 'Please sign in with the email address that purchased this package to confirm your appointment.'
-                });
+            const redeemAuthRejection = validateNativeV2ClientSession(clientSession, 'redeem your package credit');
+            if (redeemAuthRejection) {
+                return res.status(redeemAuthRejection.status).json(redeemAuthRejection.body);
             }
 
             const eventId = String(req.body?.eventId || decoded.serviceId || '').trim();

@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const axios = require('axios');
 const { signToken, verifyToken, encryptSecret, decryptSecret } = require('./crypto');
 
+const SIMPLYBOOK_RPC_URL = 'https://user-api.simplybook.me';
 const SIMPLYBOOK_REST_V2_URL = 'https://user-api-v2.simplybook.me';
 const CLIENT_COOKIE_NAME = 'sb_client_session';
 const SHORT_SESSION_TTL = 8 * 60 * 60;       // 8 hours
@@ -59,21 +60,88 @@ async function isClientLoginRequired(storeConfig, callSimplyBook) {
     }
 }
 
+function extractSimplyBookV2Error(err, fallback = 'SimplyBook Public REST API v2 authentication failed') {
+    const status = err?.response?.status || null;
+    const data = err?.response?.data;
+    const rawMsg =
+        (data && typeof data === 'object' && (data.message || data.error)) ||
+        err?.message ||
+        fallback;
+    return {
+        statusCode: status,
+        message: status ? `${rawMsg} (HTTP ${status})` : String(rawMsg)
+    };
+}
+
 /**
  * Obtains a Public REST API v2 token via POST /public/auth/token (Company Login + API Key).
+ * Note: Per SimplyBook's official OpenAPI v2 spec, POST /public/auth/token requires the
+ * "Smart widget" custom feature to be enabled in SimplyBook.
  */
 async function getSimplyBookPublicV2Token(storeConfig) {
     const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
     const key = String(storeConfig?.simplybookApiKey || '').trim();
-    if (!company || !key) return null;
+    if (!company || !key) {
+        return { ok: false, company, token: null, error: 'SimplyBook Company Login or API Key is missing.', statusCode: 400 };
+    }
 
-    const res = await axios.post(
-        `${SIMPLYBOOK_REST_V2_URL}/public/auth/token`,
-        { company, key },
-        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
-    );
-    const token = res.data?.token || '';
-    return token ? { company, token } : null;
+    try {
+        const res = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/auth/token`,
+            { company, key },
+            { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
+        );
+        const token = res.data?.token || '';
+        if (!token) {
+            return { ok: false, company, token: null, error: 'SimplyBook /public/auth/token returned no token.', statusCode: res.status || 502 };
+        }
+        return { ok: true, company, token, method: 'public_v2_auth_token', error: null, statusCode: 200 };
+    } catch (err) {
+        const parsed = extractSimplyBookV2Error(err, 'POST /public/auth/token failed');
+        return { ok: false, company, token: null, method: null, error: parsed.message, statusCode: parsed.statusCode };
+    }
+}
+
+async function getSimplyBookJsonRpcPublicToken(storeConfig) {
+    const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
+    const key = String(storeConfig?.simplybookApiKey || '').trim();
+    if (!company || !key) return null;
+    try {
+        const res = await axios.post(
+            `${SIMPLYBOOK_RPC_URL}/login`,
+            { jsonrpc: '2.0', method: 'getToken', params: [company, key], id: 1 },
+            { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
+        );
+        const token = typeof res.data?.result === 'string' ? res.data.result.trim() : '';
+        return token ? { company, token } : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Read-only probe for App Settings: checks whether SimplyBook Public REST API v2
+ * (/public/auth/token) accepts this store's saved Company Login + API Key.
+ */
+async function probeSimplyBookPublicV2Auth(storeConfig) {
+    const primary = await getSimplyBookPublicV2Token(storeConfig);
+    if (primary.ok) {
+        return {
+            ok: true,
+            method: primary.method,
+            statusCode: 200,
+            error: null
+        };
+    }
+    return {
+        ok: false,
+        method: null,
+        statusCode: primary.statusCode || 401,
+        error: primary.error,
+        hint: primary.statusCode === 401
+            ? 'SimplyBook REST API v2 (/public/auth/token) rejected the API Key. Ensure the "Smart widget" custom feature is enabled in SimplyBook Custom Features and that the API Key matches.'
+            : 'SimplyBook Public REST API v2 could not be reached.'
+    };
 }
 
 /**
@@ -81,33 +149,75 @@ async function getSimplyBookPublicV2Token(storeConfig) {
  * to obtain a client-scoped X-Token (remember=true gives 30-day lifetime).
  * Required for native SimplyBook v2 invoice creation, package purchase, native package instances,
  * and prepaid package booking redemption.
+ *
+ * Tries official `POST /public/auth/token` first, then tests JSON-RPC `getToken` as X-Token
+ * fallback if `/public/auth/token` fails. Returns structured `{ token, method, error, statusCode }`.
  */
 async function loginSimplyBookPublicV2Client(storeConfig, { email, password, remember = true }) {
-    try {
-        const pub = await getSimplyBookPublicV2Token(storeConfig);
-        if (!pub) return null;
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const rawPassword = String(password || '');
+    const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
+
+    const tryClientLoginWithToken = async (pubToken, methodLabel) => {
         const res = await axios.post(
             `${SIMPLYBOOK_REST_V2_URL}/public/clients/login`,
             {
-                login: String(email || '').trim().toLowerCase(),
-                password: String(password || ''),
+                login: cleanEmail,
+                password: rawPassword,
                 remember: Boolean(remember)
             },
             {
                 headers: {
-                    'X-Company-Login': pub.company,
-                    'X-Token': pub.token,
+                    'X-Company-Login': company,
+                    'X-Token': pubToken,
                     'Content-Type': 'application/json',
                     Accept: 'application/json'
                 },
                 timeout: 10000
             }
         );
-        return res.data?.token || null;
-    } catch (err) {
-        console.warn('[SimplyBook v2 Client Login] Warning:', err.response?.data?.message || err.message);
-        return null;
+        const clientToken = res.data?.token || null;
+        if (!clientToken) {
+            return { token: null, method: null, error: 'SimplyBook /public/clients/login returned no client token.', statusCode: res.status || 502 };
+        }
+        return { token: clientToken, method: methodLabel, error: null, statusCode: 200 };
+    };
+
+    const primary = await getSimplyBookPublicV2Token(storeConfig);
+    if (primary.ok && primary.token) {
+        try {
+            return await tryClientLoginWithToken(primary.token, 'public_v2_auth_token');
+        } catch (err) {
+            const parsed = extractSimplyBookV2Error(err, 'POST /public/clients/login failed');
+            console.warn('[SimplyBook v2 Client Login] /public/clients/login error:', parsed.message);
+            return { token: null, method: null, error: parsed.message, statusCode: parsed.statusCode };
+        }
     }
+
+    // Fallback: test if this SimplyBook cluster accepts JSON-RPC getToken() as X-Token on /public/clients/login
+    const rpcPub = await getSimplyBookJsonRpcPublicToken(storeConfig);
+    if (rpcPub?.token) {
+        try {
+            return await tryClientLoginWithToken(rpcPub.token, 'json_rpc_get_token_fallback');
+        } catch (fallbackErr) {
+            const parsedFb = extractSimplyBookV2Error(fallbackErr, 'Fallback /public/clients/login failed');
+            console.warn('[SimplyBook v2 Client Login] Primary /public/auth/token failed:', primary.error, '| JSON-RPC fallback failed:', parsedFb.message);
+            return {
+                token: null,
+                method: null,
+                error: primary.error || parsedFb.message,
+                statusCode: primary.statusCode || parsedFb.statusCode
+            };
+        }
+    }
+
+    console.warn('[SimplyBook v2 Client Login] /public/auth/token failed:', primary.error);
+    return {
+        token: null,
+        method: null,
+        error: primary.error || 'Unable to obtain SimplyBook Public REST API v2 token.',
+        statusCode: primary.statusCode || 401
+    };
 }
 
 /**
@@ -151,13 +261,18 @@ async function loginSimplyBookClient(storeConfig, callSimplyBook, { email, passw
     }
 
     // Also obtain SimplyBook Public REST API v2 client token for native package & invoice endpoints
-    const publicV2Token = await loginSimplyBookPublicV2Client(storeConfig, {
+    const v2Auth = await loginSimplyBookPublicV2Client(storeConfig, {
         email: cleanEmail,
         password: rawPassword,
         remember: true
     });
 
-    return { ...client, publicV2Token: publicV2Token || null };
+    return {
+        ...client,
+        publicV2Token: v2Auth?.token || null,
+        publicV2AuthMethod: v2Auth?.method || null,
+        publicV2Error: v2Auth?.token ? null : (v2Auth?.error || null)
+    };
 }
 
 /**
@@ -259,13 +374,26 @@ async function registerSimplyBookClient(storeConfig, callSimplyBook, {
     }
 
     // Obtain SimplyBook Public REST API v2 client token right after registration (never storing password)
-    const publicV2Token = client.publicV2Token || (await loginSimplyBookPublicV2Client(storeConfig, {
-        email: cleanEmail,
-        password: rawPassword,
-        remember: true
-    }));
+    let publicV2Token = client.publicV2Token || null;
+    let publicV2AuthMethod = client.publicV2AuthMethod || null;
+    let publicV2Error = client.publicV2Error || null;
+    if (!publicV2Token) {
+        const v2Auth = await loginSimplyBookPublicV2Client(storeConfig, {
+            email: cleanEmail,
+            password: rawPassword,
+            remember: true
+        });
+        publicV2Token = v2Auth?.token || null;
+        publicV2AuthMethod = v2Auth?.method || null;
+        publicV2Error = v2Auth?.token ? null : (v2Auth?.error || null);
+    }
 
-    return { ...client, publicV2Token: publicV2Token || null };
+    return {
+        ...client,
+        publicV2Token,
+        publicV2AuthMethod,
+        publicV2Error
+    };
 }
 
 /**
@@ -305,6 +433,7 @@ function issueClientSession(res, {
     clientId,
     clientHash,
     publicV2Token = null,
+    publicV2Error = null,
     name,
     email,
     phone,
@@ -319,6 +448,7 @@ function issueClientSession(res, {
             cid: String(clientId),
             ch: String(clientHash || ''),
             p2t: publicV2Token ? encryptSecret(String(publicV2Token)) : '',
+            p2e: publicV2Token ? '' : String(publicV2Error || '').slice(0, 200),
             nm: String(name || ''),
             em: String(email || '').trim().toLowerCase(),
             ph: String(phone || ''),
@@ -377,11 +507,14 @@ function readClientSession(req, expectedShop = null) {
     if (expectedShop && payload.shop && payload.shop !== expectedShop) {
         return null;
     }
+    const decryptedV2 = payload.p2t ? decryptSecret(payload.p2t) : null;
     return {
         shop: payload.shop || '',
         clientId: String(payload.cid),
         clientHash: String(payload.ch || ''),
-        publicV2Token: payload.p2t ? decryptSecret(payload.p2t) : null,
+        publicV2Token: decryptedV2 || null,
+        hasPublicV2Session: Boolean(decryptedV2),
+        publicV2Error: decryptedV2 ? null : (String(payload.p2e || '').trim() || null),
         name: String(payload.nm || ''),
         email: String(payload.em || '').trim().toLowerCase(),
         phone: String(payload.ph || ''),
@@ -434,6 +567,7 @@ module.exports = {
     computeSimplyBookClientSign,
     isClientLoginRequired,
     getSimplyBookPublicV2Token,
+    probeSimplyBookPublicV2Auth,
     loginSimplyBookPublicV2Client,
     loginSimplyBookClient,
     registerSimplyBookClient,

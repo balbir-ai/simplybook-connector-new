@@ -14,6 +14,7 @@ const {
 } = require('./shopify');
 const { getPaymentProvidersStatus } = require('./payments');
 const { probeSimplyBookAdminCapabilities } = require('./simplybook-packages.service');
+const { probeSimplyBookPublicV2Auth } = require('./client-auth.service');
 
 const settingsRouter = express.Router();
 const SIMPLYBOOK_URL = 'https://user-api.simplybook.me';
@@ -473,7 +474,10 @@ function renderSettingsPage(shop) {
         });
         const data = await res.json();
         if (res.ok && data.success) {
-          showAlert('ok', 'SimplyBook.me connection verified successfully for ' + data.companyLogin + '.');
+          const v2Note = data.publicV2?.ok
+            ? ' Public REST API v2 (packages) is also verified.'
+            : ' Warning: Public REST API v2 returned: ' + (data.publicV2?.error || 'unavailable') + ' — ' + (data.publicV2?.hint || 'enable the Smart widget custom feature in SimplyBook for native package checkout.');
+          showAlert(data.publicV2?.ok ? 'ok' : 'err', 'SimplyBook JSON-RPC verified for ' + data.companyLogin + '.' + v2Note);
         } else {
           showAlert('err', data.error || 'SimplyBook.me connection test failed.');
         }
@@ -585,9 +589,13 @@ settingsRouter.post('/api/admin/settings/test-simplybook', requireAdminApiAuth, 
             });
         }
 
+        const publicV2 = await probeSimplyBookPublicV2Auth(storeConfig);
+
         return res.json({
             success: true,
-            companyLogin: storeConfig.simplybookCompanyLogin
+            companyLogin: storeConfig.simplybookCompanyLogin,
+            jsonRpcOk: true,
+            publicV2
         });
     } catch (error) {
         return res.status(500).json({
