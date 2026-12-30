@@ -17,7 +17,7 @@ api_version = "2025-01"
   uri = "/api/webhooks"
 
 [access_scopes]
-scopes = "write_app_proxy"
+scopes = "write_app_proxy,read_customers,write_customers"
 
 [auth]
 redirect_urls = [

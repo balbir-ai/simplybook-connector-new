@@ -12,7 +12,12 @@ const {
     getAuthenticatedAdminShop
 } = require('./shopify');
 const { settingsRouter, renderInstallPage, renderSettingsPage } = require('./settings.router');
-const { bookingRouter, paymentCallbacksRouter, stripeWebhookHandler } = require('./simplybook-rpc.router');
+const { bookingRouter, paymentCallbacksRouter, stripeWebhookHandler, rpcDeps } = require('./simplybook-rpc.router');
+const { createPackagesRouter } = require('./packages.router');
+const { createAdminPackagesRouter } = require('./admin-packages.router');
+
+const { packagesProxyRouter, packagesCronRouter } = createPackagesRouter(rpcDeps);
+const adminPackagesRouter = createAdminPackagesRouter(rpcDeps);
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -41,7 +46,7 @@ app.post(
 app.use(cors({
     origin: true,
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Shopify-Shop-Domain', 'X-Idempotency-Key'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Shopify-Shop-Domain', 'X-Idempotency-Key', 'X-Client-Session'],
     credentials: true
 }));
 
@@ -57,8 +62,9 @@ app.get(
     shopify.redirectToShopifyOrAppRoot()
 );
 
-// Per-store Shopify App Settings UI & Admin API
+// Per-store Shopify App Settings UI & Admin API (including DataCX & Package Automation)
 app.use(settingsRouter);
+app.use(adminPackagesRouter);
 
 /**
  * Shopify App Proxy edge servers can intercept HTTP 4xx/5xx responses and replace
@@ -86,15 +92,15 @@ function ensureShopifyProxyJsonEnvelope(_req, res, next) {
 }
 
 // Shopify App Proxy routes (https://<shop>.myshopify.com/apps/booking/* -> /proxy/*)
-app.use('/proxy', verifyAppProxy, ensureShopifyProxyJsonEnvelope, bookingRouter);
+app.use('/proxy', verifyAppProxy, ensureShopifyProxyJsonEnvelope, bookingRouter, packagesProxyRouter);
 
-// Direct payment callbacks & webhooks (Stripe return, PayPal capture/webhook, signed cancel)
-app.use('/api', paymentCallbacksRouter);
+// Direct payment callbacks, webhooks & cron scheduler
+app.use('/api', paymentCallbacksRouter, packagesCronRouter);
 
 // Optional direct /api booking endpoints (disabled by default in production so storefront
 // traffic must pass through Shopify App Proxy HMAC verification)
 if (process.env.ALLOW_DIRECT_API_BOOKING === 'true') {
-    app.use('/api', bookingRouter);
+    app.use('/api', bookingRouter, packagesProxyRouter);
 }
 
 // Always return JSON (never Express HTML <!DOCTYPE html>) for unmatched App Proxy / API routes

@@ -15,6 +15,23 @@ const {
 } = require('./db');
 const { PUBLIC_BASE_URL } = require('./shopify');
 const { signToken, verifyToken } = require('./crypto');
+const { activatePaidPackagePurchase, cancelPendingPackagePurchase } = require('./packages.router');
+const { resolveAndValidateCoupon } = require('./coupons.service');
+const {
+    isClientLoginRequired,
+    loginSimplyBookClient,
+    registerSimplyBookClient,
+    remindSimplyBookClientPassword,
+    issueClientSession,
+    readClientSession,
+    clearClientSessionCookie,
+    buildSimplyBookAuthorizedClientData,
+    isClientAuthRequiredRpcError
+} = require('./client-auth.service');
+const {
+    findOrCreateShopifyCustomer,
+    buildShopifyMultipassUrl
+} = require('./shopify-customer.service');
 const {
     createStripeCheckoutSession,
     retrieveStripeCheckoutSession,
@@ -737,8 +754,21 @@ async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailabi
     let promoDetails = null;
 
     if (couponCode) {
-        const promoInfo = await callSimplyBook(storeConfig, 'getPromocodeInfo', [couponCode], true);
-        const evaluation = evaluatePromoCode(promoInfo, originalPrice, eventId);
+        const startDateTime = `${date} ${time.length === 5 ? `${time}:00` : time}`;
+        const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
+            code: couponCode,
+            targetType: 'consultation',
+            serviceId: eventId,
+            startDateTime,
+            count,
+            clientData: {
+                name: String(clientData.name).trim(),
+                email: String(clientData.email).trim(),
+                phone: clientData.phone ? String(clientData.phone).trim() : ''
+            },
+            basePrice: originalPrice,
+            currency: pricing.currency
+        });
         if (!evaluation.valid) {
             const err = new Error(evaluation.error || 'Invalid promo code');
             err.statusCode = 422;
@@ -748,7 +778,9 @@ async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailabi
         discountAmount = evaluation.discountAmount;
         finalPrice = evaluation.finalPrice;
         promoDetails = {
-            code: couponCode,
+            code: evaluation.couponCode || couponCode,
+            title: evaluation.couponTitle || evaluation.couponCode || couponCode,
+            source: 'simplybook',
             discountType: evaluation.discountType,
             discountValue: evaluation.discountValue,
             discountAmount
@@ -987,11 +1019,17 @@ router.post('/book', async (req, res) => {
     try {
         const { shop, storeConfig } = await resolveStoreContext(req);
         const providersStatus = getPaymentProvidersStatus(storeConfig);
+        const clientSession = readClientSession(req, shop);
 
         // 1. Validate everything including final live slot availability
         const prepared = await prepareAndValidateBooking(storeConfig, req.body, {
             verifySlotAvailability: true
         });
+        const simplyBookClientData = buildSimplyBookAuthorizedClientData(
+            storeConfig,
+            clientSession,
+            prepared.clientData
+        );
 
         // 2. Test / Dry-Run Mode: NEVER create an actual booking (including free consultations!)
         if (isBookingTestMode(req)) {
@@ -1073,7 +1111,7 @@ router.post('/book', async (req, res) => {
                 prepared.unitId,
                 prepared.date,
                 prepared.time,
-                prepared.clientData,
+                simplyBookClientData,
                 prepared.additionalFields,
                 prepared.count
             ]);
@@ -1147,7 +1185,7 @@ router.post('/book', async (req, res) => {
             prepared.unitId,
             prepared.date,
             prepared.time,
-            prepared.clientData,
+            simplyBookClientData,
             prepared.additionalFields,
             prepared.count
         ]);
@@ -1269,6 +1307,15 @@ router.post('/book', async (req, res) => {
             await releaseBookingAttempt(attemptKey).catch(() => {});
         }
         console.error('Booking Error:', error.message);
+        if (isClientAuthRequiredRpcError(error)) {
+            return res.status(401).json({
+                success: false,
+                code: 'CLIENT_AUTH_REQUIRED',
+                requireClientAuth: true,
+                bookingCreated: false,
+                error: 'Please sign in or create an account to continue to payment.'
+            });
+        }
         return res.status(error.statusCode || 500).json({
             success: false,
             code: error.code || undefined,
@@ -1301,6 +1348,22 @@ async function handleStripeReturn(req, res) {
         const bookingRef = meta.booking_code || meta.booking_id || '';
 
         if (session.payment_status === 'paid') {
+            if (meta.flow === 'package' && meta.purchase_id) {
+                await activatePaidPackagePurchase(storeConfig, meta.purchase_id, {
+                    paymentMethod: 'stripe',
+                    transactionId: session.payment_intent || session.id,
+                    paidAmount: session.amount_total !== undefined ? Number((session.amount_total / 100).toFixed(2)) : undefined
+                });
+                if (storeConfig.bookingSuccessUrl) {
+                    let target = appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true);
+                    target = appendQueryParam(target, 'purchase_id', meta.purchase_id, true);
+                    target = appendQueryParam(target, 'session_id', session.id, true);
+                    target = appendQueryParam(target, 'payment_status', 'paid', true);
+                    return res.redirect(target);
+                }
+                return res.json({ success: true, flow: 'package', status: 'paid', purchaseId: meta.purchase_id, sessionId: session.id });
+            }
+
             if (meta.booking_id && meta.booking_hash) {
                 await confirmSimplyBookBooking(storeConfig, meta, `stripe:${session.id}`, 'stripe');
             }
@@ -1317,7 +1380,12 @@ async function handleStripeReturn(req, res) {
         if (session.status === 'complete' && session.payment_status === 'unpaid') {
             if (storeConfig.bookingSuccessUrl) {
                 let target = appendQueryParam(storeConfig.bookingSuccessUrl, 'session_id', session.id, true);
-                if (bookingRef) target = appendQueryParam(target, 'booking_code', bookingRef, true);
+                if (meta.flow === 'package' && meta.purchase_id) {
+                    target = appendQueryParam(target, 'type', 'package', true);
+                    target = appendQueryParam(target, 'purchase_id', meta.purchase_id, true);
+                } else if (bookingRef) {
+                    target = appendQueryParam(target, 'booking_code', bookingRef, true);
+                }
                 target = appendQueryParam(target, 'payment_status', 'pending', true);
                 return res.redirect(target);
             }
@@ -1325,13 +1393,20 @@ async function handleStripeReturn(req, res) {
         }
 
         // Self-healing cleanup if session already expired before webhook arrived
-        if (session.status === 'expired' && session.payment_status === 'unpaid' && meta.booking_id && meta.booking_hash) {
-            await cancelUnpaidBookingIfPending(storeConfig, {
-                bookingId: meta.booking_id,
-                bookingHash: meta.booking_hash,
-                attemptKey: meta.attempt_key || null,
-                reason: 'stripe_return_expired'
-            });
+        if (session.status === 'expired' && session.payment_status === 'unpaid') {
+            if (meta.flow === 'package' && meta.purchase_id) {
+                await cancelPendingPackagePurchase(storeConfig, meta.purchase_id, {
+                    attemptKey: meta.attempt_key || null,
+                    reason: 'stripe_session_expired'
+                });
+            } else if (meta.booking_id && meta.booking_hash) {
+                await cancelUnpaidBookingIfPending(storeConfig, {
+                    bookingId: meta.booking_id,
+                    bookingHash: meta.booking_hash,
+                    attemptKey: meta.attempt_key || null,
+                    reason: 'stripe_return_expired'
+                });
+            }
         }
 
         if (storeConfig.bookingCancelUrl) {
@@ -1359,13 +1434,36 @@ async function handlePaymentCancel(req, res) {
     const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     const payload = token ? verifyToken(token) : null;
 
-    if (!payload || !payload.bookingId || !payload.bookingHash) {
+    if (!payload || (payload.flow === 'package' ? !payload.purchaseId : (!payload.bookingId || !payload.bookingHash))) {
         return res.status(400).json({ success: false, error: 'Invalid or expired payment cancel token' });
     }
 
     try {
         const shop = payload.shop ? normalizeShop(payload.shop) : null;
         const storeConfig = await getStoreSettings(shop, { allowEnvFallback: !shop });
+
+        if (payload.flow === 'package') {
+            const pkgRes = await cancelPendingPackagePurchase(storeConfig, payload.purchaseId, {
+                attemptKey: payload.attemptKey || null,
+                reason: `${payload.provider || 'payment'}_user_cancel`
+            });
+            if (pkgRes.alreadyActive && storeConfig.bookingSuccessUrl) {
+                return res.redirect(appendQueryParam(
+                    appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true),
+                    'purchase_id',
+                    payload.purchaseId,
+                    true
+                ));
+            }
+            if (storeConfig.bookingCancelUrl) {
+                let redirectUrl = appendQueryParam(storeConfig.bookingCancelUrl, 'cancelled', '1', true);
+                redirectUrl = appendQueryParam(redirectUrl, 'type', 'package', true);
+                redirectUrl = appendQueryParam(redirectUrl, 'provider', payload.provider || 'payment', true);
+                return res.redirect(redirectUrl);
+            }
+            return res.json({ success: true, cancelled: pkgRes.cancelled, purchaseId: payload.purchaseId });
+        }
+
         const result = await cancelUnpaidBookingIfPending(storeConfig, {
             bookingId: payload.bookingId,
             bookingHash: payload.bookingHash,
@@ -1450,7 +1548,12 @@ async function handlePayPalCapture(req, res) {
         }
 
         if (captureData.status !== 'COMPLETED' || captureStatus !== 'COMPLETED') {
-            if (metadata?.booking_id && metadata?.booking_hash) {
+            if (metadata?.flow === 'package' && metadata?.purchase_id) {
+                await cancelPendingPackagePurchase(storeConfig, metadata.purchase_id, {
+                    attemptKey,
+                    reason: `paypal_status_${captureStatus || captureData.status}`
+                });
+            } else if (metadata?.booking_id && metadata?.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: metadata.booking_id,
                     bookingHash: metadata.booking_hash,
@@ -1465,6 +1568,26 @@ async function handlePayPalCapture(req, res) {
                 success: false,
                 error: `PayPal capture not completed (status: ${captureStatus || captureData.status})`
             });
+        }
+
+        if (metadata?.flow === 'package' && metadata?.purchase_id) {
+            if (metadata.shop && storeConfig?.shop && normalizeShop(metadata.shop) !== storeConfig.shop) {
+                return res.status(403).json({ success: false, error: 'PayPal order does not belong to this store.' });
+            }
+            const paidVal = capture?.amount?.value !== undefined ? Number(capture.amount.value) : undefined;
+            await activatePaidPackagePurchase(storeConfig, metadata.purchase_id, {
+                paymentMethod: 'paypal',
+                transactionId: capture?.id || orderId,
+                paidAmount: paidVal
+            });
+            if (req.method === 'GET') {
+                let redirectUrl = appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true);
+                redirectUrl = appendQueryParam(redirectUrl, 'purchase_id', metadata.purchase_id, true);
+                redirectUrl = appendQueryParam(redirectUrl, 'paypal_order_id', orderId, true);
+                redirectUrl = appendQueryParam(redirectUrl, 'payment_status', 'paid', true);
+                return res.redirect(redirectUrl);
+            }
+            return res.json({ success: true, flow: 'package', status: 'COMPLETED', activated: true, purchaseId: metadata.purchase_id, orderId });
         }
 
         if (metadata) {
@@ -1501,6 +1624,20 @@ async function handlePayPalCapture(req, res) {
 
                 // Self-healing recovery: if PayPal actually captured the payment before our request timed out, confirm instead of cancelling!
                 if (orderInfo?.status === 'COMPLETED' && capStatus === 'COMPLETED') {
+                    if (meta?.flow === 'package' && meta?.purchase_id) {
+                        await activatePaidPackagePurchase(storeConfig, meta.purchase_id, {
+                            paymentMethod: 'paypal',
+                            transactionId: cap?.id || orderId
+                        });
+                        if (req.method === 'GET' && storeConfig.bookingSuccessUrl) {
+                            let target = appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true);
+                            target = appendQueryParam(target, 'purchase_id', meta.purchase_id, true);
+                            target = appendQueryParam(target, 'paypal_order_id', orderId, true);
+                            target = appendQueryParam(target, 'payment_status', 'paid', true);
+                            return res.redirect(target);
+                        }
+                        return res.json({ success: true, flow: 'package', status: 'COMPLETED', activated: true, recovered: true, orderId });
+                    }
                     if (meta) {
                         await confirmSimplyBookBooking(storeConfig, meta, `paypal:${cap?.id || orderId}`, 'paypal');
                     }
@@ -1523,7 +1660,12 @@ async function handlePayPalCapture(req, res) {
                     return res.json({ success: true, status: 'PENDING', confirmed: false, orderId });
                 }
 
-                if (meta?.booking_id && meta?.booking_hash) {
+                if (meta?.flow === 'package' && meta?.purchase_id) {
+                    await cancelPendingPackagePurchase(storeConfig, meta.purchase_id, {
+                        attemptKey,
+                        reason: 'paypal_capture_failed'
+                    });
+                } else if (meta?.booking_id && meta?.booking_hash) {
                     await cancelUnpaidBookingIfPending(storeConfig, {
                         bookingId: meta.booking_id,
                         bookingHash: meta.booking_hash,
@@ -1564,7 +1706,17 @@ async function handlePayPalWebhook(req, res) {
         const metadata = parsePayPalCustomId(resource.custom_id);
 
         if (event.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
-            if (metadata) {
+            if (metadata?.flow === 'package' && metadata?.purchase_id) {
+                if (metadata.shop && storeConfig?.shop && normalizeShop(metadata.shop) !== storeConfig.shop) {
+                    throw new Error(`Shop mismatch in PayPal package webhook (${metadata.shop} !== ${storeConfig.shop})`);
+                }
+                const paidVal = resource?.amount?.value !== undefined ? Number(resource.amount.value) : undefined;
+                await activatePaidPackagePurchase(storeConfig, metadata.purchase_id, {
+                    paymentMethod: 'paypal',
+                    transactionId: resource.id || event.id,
+                    paidAmount: paidVal
+                });
+            } else if (metadata) {
                 await confirmSimplyBookBooking(storeConfig, metadata, `paypal:${resource.id || event.id}`, 'paypal');
             } else {
                 console.warn('[PayPal Webhook] PAYMENT.CAPTURE.COMPLETED missing custom_id metadata');
@@ -1573,7 +1725,11 @@ async function handlePayPalWebhook(req, res) {
             event.event_type === 'PAYMENT.CAPTURE.DENIED' ||
             event.event_type === 'PAYMENT.CAPTURE.DECLINED'
         ) {
-            if (metadata?.booking_id && metadata?.booking_hash) {
+            if (metadata?.flow === 'package' && metadata?.purchase_id) {
+                await cancelPendingPackagePurchase(storeConfig, metadata.purchase_id, {
+                    reason: event.event_type
+                });
+            } else if (metadata?.booking_id && metadata?.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: metadata.booking_id,
                     bookingHash: metadata.booking_hash,
@@ -1614,16 +1770,31 @@ async function stripeWebhookHandler(req, res) {
 
     try {
         const session = event.data?.object || {};
-        if (event.type === 'checkout.session.completed' && session.payment_status === 'paid') {
-            await confirmSimplyBookBooking(storeConfig, session.metadata, `stripe:${session.id}`, 'stripe');
-        } else if (event.type === 'checkout.session.async_payment_succeeded') {
-            await confirmSimplyBookBooking(storeConfig, session.metadata, `stripe:${session.id}`, 'stripe');
+        const meta = session.metadata || {};
+
+        if ((event.type === 'checkout.session.completed' && session.payment_status === 'paid') || event.type === 'checkout.session.async_payment_succeeded') {
+            if (meta.flow === 'package' && meta.purchase_id) {
+                if (meta.shop && storeConfig?.shop && normalizeShop(meta.shop) !== storeConfig.shop) {
+                    throw new Error(`Shop mismatch in Stripe package webhook (${meta.shop} !== ${storeConfig.shop})`);
+                }
+                await activatePaidPackagePurchase(storeConfig, meta.purchase_id, {
+                    paymentMethod: 'stripe',
+                    transactionId: session.payment_intent || session.id,
+                    paidAmount: session.amount_total !== undefined ? Number((session.amount_total / 100).toFixed(2)) : undefined
+                });
+            } else {
+                await confirmSimplyBookBooking(storeConfig, meta, `stripe:${session.id}`, 'stripe');
+            }
         } else if (
             event.type === 'checkout.session.expired' ||
             event.type === 'checkout.session.async_payment_failed'
         ) {
-            const meta = session.metadata || {};
-            if (meta.booking_id && meta.booking_hash) {
+            if (meta.flow === 'package' && meta.purchase_id) {
+                await cancelPendingPackagePurchase(storeConfig, meta.purchase_id, {
+                    attemptKey: meta.attempt_key || null,
+                    reason: event.type
+                });
+            } else if (meta.booking_id && meta.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: meta.booking_id,
                     bookingHash: meta.booking_hash,
@@ -1896,19 +2067,220 @@ router.get('/intake-forms', async (req, res) => {
     }
 });
 
+// =========================================================================
+// Client Authentication (SimplyBook Client Login + Shopify Customer Sync)
+// =========================================================================
+
+router.get('/client/session', async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const { shop, storeConfig } = await resolveStoreContext(req);
+        const session = readClientSession(req, shop);
+        const [clientLoginRequired, companyDetails] = await Promise.all([
+            isClientLoginRequired(storeConfig, callSimplyBook),
+            fetchCompanyDetails(storeConfig).catch(() => ({ companyName: storeConfig.simplybookCompanyLogin || '' }))
+        ]);
+
+        return res.json({
+            success: true,
+            authenticated: Boolean(session?.clientId),
+            clientLoginRequired,
+            companyName: companyDetails.companyName || storeConfig.simplybookCompanyLogin || '',
+            shopifyLoggedInCustomerId: req.shopifyProxy?.loggedInCustomerId || null,
+            multipassEnabled: Boolean(storeConfig.shopifyMultipassSecret),
+            client: session
+                ? {
+                    clientId: session.clientId,
+                    name: session.name,
+                    email: session.email,
+                    phone: session.phone,
+                    shopifyCustomerId: session.shopifyCustomerId || req.shopifyProxy?.loggedInCustomerId || null
+                }
+                : null
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+});
+
+router.post('/client/login', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const { shop, storeConfig } = await resolveStoreContext(req);
+        const { email, password, rememberMe = false, returnTo = '' } = req.body || {};
+
+        const sbClient = await loginSimplyBookClient(storeConfig, callSimplyBook, { email, password });
+
+        // Link/ensure corresponding Shopify customer record without storing/syncing passwords
+        const shopifySync = shop
+            ? await findOrCreateShopifyCustomer(shop, {
+                name: sbClient.name,
+                email: sbClient.email,
+                phone: sbClient.phone
+            })
+            : { synced: false, customer: null, reason: 'no_shop_context' };
+
+        const shopifyCustomerId = shopifySync.customer?.id || req.shopifyProxy?.loggedInCustomerId || null;
+
+        const issued = issueClientSession(res, {
+            shop,
+            clientId: sbClient.clientId,
+            clientHash: sbClient.clientHash,
+            name: sbClient.name,
+            email: sbClient.email,
+            phone: sbClient.phone,
+            shopifyCustomerId,
+            rememberMe: Boolean(rememberMe)
+        });
+
+        const multipassUrl = buildShopifyMultipassUrl(storeConfig, {
+            email: sbClient.email,
+            name: sbClient.name,
+            returnTo
+        });
+
+        return res.json({
+            success: true,
+            authenticated: true,
+            clientSessionToken: issued.token,
+            rememberMe: issued.rememberMe,
+            client: issued.client,
+            shopifyCustomer: {
+                synced: Boolean(shopifySync.synced),
+                created: Boolean(shopifySync.created),
+                customerId: shopifyCustomerId,
+                reason: shopifySync.reason || null,
+                multipassUrl: multipassUrl || null
+            }
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            code: error.code || 'CLIENT_LOGIN_FAILED',
+            error: error.message
+        });
+    }
+});
+
+router.post('/client/register', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const { shop, storeConfig } = await resolveStoreContext(req);
+        const {
+            name,
+            email,
+            phone,
+            password,
+            acceptTerms,
+            acceptCancellation,
+            subscribeMarketing = false,
+            rememberMe = true,
+            returnTo = ''
+        } = req.body || {};
+
+        const sbClient = await registerSimplyBookClient(storeConfig, callSimplyBook, {
+            name,
+            email,
+            phone,
+            password,
+            acceptTerms: Boolean(acceptTerms),
+            acceptCancellation: Boolean(acceptCancellation),
+            subscribeMarketing: Boolean(subscribeMarketing)
+        });
+
+        // Create or link Shopify customer via Admin API (deduplicated by email, zero password sync)
+        const shopifySync = shop
+            ? await findOrCreateShopifyCustomer(shop, {
+                name: sbClient.name || name,
+                email: sbClient.email || email,
+                phone: sbClient.phone || phone,
+                subscribeMarketing: Boolean(subscribeMarketing)
+            })
+            : { synced: false, customer: null, reason: 'no_shop_context' };
+
+        const shopifyCustomerId = shopifySync.customer?.id || req.shopifyProxy?.loggedInCustomerId || null;
+
+        const issued = issueClientSession(res, {
+            shop,
+            clientId: sbClient.clientId,
+            clientHash: sbClient.clientHash,
+            name: sbClient.name || name,
+            email: sbClient.email || email,
+            phone: sbClient.phone || phone,
+            shopifyCustomerId,
+            rememberMe: Boolean(rememberMe)
+        });
+
+        const multipassUrl = buildShopifyMultipassUrl(storeConfig, {
+            email: issued.client.email,
+            name: issued.client.name,
+            returnTo
+        });
+
+        return res.json({
+            success: true,
+            authenticated: true,
+            registered: true,
+            clientSessionToken: issued.token,
+            rememberMe: issued.rememberMe,
+            client: issued.client,
+            shopifyCustomer: {
+                synced: Boolean(shopifySync.synced),
+                created: Boolean(shopifySync.created),
+                customerId: shopifyCustomerId,
+                reason: shopifySync.reason || null,
+                multipassUrl: multipassUrl || null
+            }
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            code: error.code || 'CLIENT_REGISTER_FAILED',
+            error: error.message
+        });
+    }
+});
+
+router.post('/client/remind-password', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const { storeConfig } = await resolveStoreContext(req);
+        const result = await remindSimplyBookClientPassword(storeConfig, callSimplyBook, {
+            email: req.body?.email
+        });
+        return res.json({
+            success: true,
+            sent: true,
+            email: result.email,
+            message: `Password recovery instructions have been sent to ${result.email}.`
+        });
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+router.post('/client/logout', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    clearClientSessionCookie(res);
+    return res.json({ success: true, authenticated: false });
+});
+
 router.get('/validate-promo', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
         const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
         const serviceId = req.query.serviceId || req.query.eventId || null;
+        const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+        const time = typeof req.query.time === 'string' ? req.query.time.trim() : '';
         if (!code) {
             return res.status(400).json({ success: false, error: 'Missing promo code' });
         }
 
-        const { storeConfig } = await resolveStoreContext(req);
-        const promoInfo = await callSimplyBook(storeConfig, 'getPromocodeInfo', [code]);
-        if (!promoInfo) {
-            return res.json({ success: false, error: 'Invalid promo code' });
-        }
+        const { shop, storeConfig } = await resolveStoreContext(req);
+        const clientSession = readClientSession(req, shop);
 
         let basePrice = 0;
         let currency = storeConfig.currency || 'EUR';
@@ -1929,22 +2301,34 @@ router.get('/validate-promo', async (req, res) => {
             }
         }
 
-        const evaluation = evaluatePromoCode(promoInfo, basePrice, serviceId);
+        const startDateTime = date && time ? `${date} ${time.length === 5 ? `${time}:00` : time}` : null;
+        const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
+            code,
+            targetType: 'consultation',
+            serviceId,
+            startDateTime,
+            count: 1,
+            clientData: clientSession ? { name: clientSession.name, email: clientSession.email, phone: clientSession.phone } : null,
+            basePrice,
+            currency
+        });
         if (!evaluation.valid) {
             return res.json({ success: false, error: evaluation.error });
         }
 
         return res.json({
             success: true,
-            data: promoInfo,
+            data: evaluation.raw || null,
             discount: {
-                code,
+                code: evaluation.couponCode || code,
+                title: evaluation.couponTitle || evaluation.couponCode || code,
+                source: 'simplybook',
                 discountType: evaluation.discountType,
                 discountValue: evaluation.discountValue,
                 originalPrice: evaluation.originalPrice.toFixed(2),
                 discountAmount: evaluation.discountAmount.toFixed(2),
                 finalPrice: evaluation.finalPrice.toFixed(2),
-                currency
+                currency: evaluation.currency
             }
         });
     } catch (error) {
@@ -1957,6 +2341,18 @@ module.exports = {
     bookingRouter: router,
     paymentCallbacksRouter,
     stripeWebhookHandler,
+    rpcDeps: {
+        resolveStoreContext,
+        callSimplyBook,
+        fetchCompanyDetails,
+        resolveDynamicAdditionalFields,
+        validateRequiredIntakeFields,
+        extractSlotTimesForDate,
+        extractCreatedBooking,
+        confirmSimplyBookBooking,
+        cancelSimplyBookBooking,
+        isPluginDisabledRpcError
+    },
     _helpers: {
         isItemPublicAndActive,
         buildSimplyBookImageUrl,

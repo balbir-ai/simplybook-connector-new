@@ -1,0 +1,2009 @@
+{% comment %}
+  SimplyBook Packages Section (Standalone, Multi-Store Reusable)
+  - Uses the same visual card design, overlapping banner, slider, animated arrow CTA,
+    and info popup modal as simplybook-consultations.liquid
+  - Dynamically fetches all active, visible, and purchasable packages from the store's
+    connected SimplyBook account via Shopify App Proxy (/apps/booking/packages)
+  - Zero manually configured package IDs, names, purchase URLs, or SimplyBook domains
+{% endcomment %}
+
+{%- assign sid = section.id -%}
+{%- assign proxy_base = section.settings.proxy_base_path | default: '/apps/booking' | strip -%}
+{%- assign default_booking_path = request.locale.root_url | append: '/pages/booking-appointment' | replace: '//', '/' -%}
+{%- assign booking_url = section.settings.booking_page_url | default: default_booking_path | strip -%}
+
+<style>
+  #sb-pkg-{{ sid }} {
+    width: 100%;
+    position: relative;
+    background: var(--sbp-section-bg, transparent);
+    overflow: hidden;
+    font-family: inherit;
+  }
+  #sb-pkg-{{ sid }} * {
+    box-sizing: border-box;
+  }
+  #sb-pkg-{{ sid }} [hidden] {
+    display: none !important;
+  }
+  #sb-pkg-{{ sid }}::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 58%;
+    background-color: var(--sbp-bg-1, #9b7653);
+    background-image: var(--sbp-bg-image, linear-gradient(135deg, var(--sbp-bg-1, #9b7653), var(--sbp-bg-2, #b8956f)));
+    background-size: cover;
+    background-position: center;
+    z-index: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-container {
+    max-width: 1440px;
+    margin-inline: auto;
+    padding: var(--sbp-pad-top, 64px) 48px var(--sbp-pad-bottom, 64px);
+    position: relative;
+    z-index: 1;
+  }
+  #sb-pkg-{{ sid }} .sbp-header {
+    text-align: center;
+    margin-bottom: 36px;
+  }
+  #sb-pkg-{{ sid }} .sbp-header h2 {
+    font-size: clamp(30px, 4vw, 48px);
+    font-weight: 300;
+    color: var(--sbp-banner-text, #ffffff);
+    margin: 0 0 14px;
+    line-height: 1.2;
+    letter-spacing: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-header h2 strong {
+    font-weight: 700;
+  }
+  #sb-pkg-{{ sid }} .sbp-header h2 p {
+    margin: 0;
+    display: inline;
+  }
+  #sb-pkg-{{ sid }} .sbp-subtitle {
+    font-size: 17px;
+    color: var(--sbp-banner-text, #ffffff);
+    max-width: 720px;
+    margin: 0 auto;
+    line-height: 1.55;
+    opacity: 0.94;
+  }
+  #sb-pkg-{{ sid }} .sbp-subtitle p {
+    margin: 0;
+  }
+
+  /* Slider & Cards */
+  #sb-pkg-{{ sid }} .sbp-cards-wrapper {
+    position: relative;
+    padding: 0 20px;
+  }
+  #sb-pkg-{{ sid }} .sbp-slider-nav {
+    position: absolute;
+    top: 38%;
+    transform: translateY(-50%);
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 10px;
+    background: rgba(155, 145, 134, 0.85);
+    color: #ffffff;
+    border: none;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+    transition: background 0.25s ease, opacity 0.25s ease;
+    backdrop-filter: blur(4px);
+  }
+  #sb-pkg-{{ sid }} .sbp-slider-nav:hover:not([disabled]) {
+    background: var(--sbp-cta-bg, #423430);
+  }
+  #sb-pkg-{{ sid }} .sbp-slider-nav[disabled] {
+    opacity: 0.3;
+    pointer-events: none;
+  }
+  #sb-pkg-{{ sid }} .sbp-slider-nav-left { left: -6px; }
+  #sb-pkg-{{ sid }} .sbp-slider-nav-right { right: -6px; }
+
+  #sb-pkg-{{ sid }} .sbp-track {
+    display: flex;
+    gap: 22px;
+    padding: 6px 0 18px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  #sb-pkg-{{ sid }} .sbp-track.is-centered {
+    justify-content: center;
+  }
+  #sb-pkg-{{ sid }} .sbp-track::-webkit-scrollbar {
+    display: none;
+  }
+
+  #sb-pkg-{{ sid }} .sbp-card {
+    background: var(--sbp-card-bg, #f7f6f5);
+    border-radius: 20px;
+    overflow: hidden;
+    transition: transform 0.25s ease, box-shadow 0.25s ease;
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 calc((100% - 44px) / 3);
+    max-width: 420px;
+    min-width: 300px;
+    scroll-snap-align: start;
+    box-shadow: 0 8px 24px rgba(42, 29, 15, 0.08);
+  }
+  #sb-pkg-{{ sid }} .sbp-card:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 14px 30px rgba(42, 29, 15, 0.12);
+  }
+  #sb-pkg-{{ sid }} .sbp-card-img-wrap {
+    position: relative;
+    width: 100%;
+    height: 230px;
+    overflow: hidden;
+    background: #efe6da;
+  }
+  #sb-pkg-{{ sid }} .sbp-card-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.35s ease;
+  }
+  #sb-pkg-{{ sid }} .sbp-card:hover .sbp-card-img {
+    transform: scale(1.03);
+  }
+  #sb-pkg-{{ sid }} .sbp-card-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, #f3e6d6, #e5d1b8);
+    color: #8c6840;
+  }
+  #sb-pkg-{{ sid }} .sbp-badge {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    background: var(--sbp-badge-bg, #8b5e34);
+    color: #ffffff;
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    z-index: 2;
+  }
+
+  #sb-pkg-{{ sid }} .sbp-card-content {
+    padding: 20px 22px 22px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  #sb-pkg-{{ sid }} .sbp-card-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--sbp-text-primary, #423430);
+    line-height: 1.3;
+    margin: 0 0 12px;
+  }
+  #sb-pkg-{{ sid }} .sbp-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  #sb-pkg-{{ sid }} .sbp-validity {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 14.5px;
+    color: var(--sbp-text-primary, #423430);
+    font-weight: 600;
+  }
+  #sb-pkg-{{ sid }} .sbp-info-btn {
+    background: transparent;
+    border: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 50%;
+    color: var(--sbp-text-primary, #423430);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.2s ease;
+    flex-shrink: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-info-btn:hover {
+    background: rgba(66, 52, 48, 0.08);
+  }
+
+  #sb-pkg-{{ sid }} .sbp-included-wrap {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    background: #ffffff;
+    border: 1px solid #ebe4dc;
+    border-radius: 12px;
+  }
+  #sb-pkg-{{ sid }} .sbp-included-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #8c7a6b;
+    margin: 0 0 6px;
+  }
+  #sb-pkg-{{ sid }} .sbp-included-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  #sb-pkg-{{ sid }} .sbp-included-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13.5px;
+    color: var(--sbp-text-primary, #423430);
+  }
+  #sb-pkg-{{ sid }} .sbp-included-qty {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--sbp-badge-bg, #8b5e34);
+    background: #f6ede2;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  #sb-pkg-{{ sid }} .sbp-snippet {
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: #6f5f56;
+    margin: 0 0 14px;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  #sb-pkg-{{ sid }} .sbp-start-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    color: #6f5f56;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-input {
+    padding: 6px 10px;
+    border: 1px solid #d9cbb9;
+    border-radius: 8px;
+    background: #ffffff;
+    color: var(--sbp-text-primary, #423430);
+    font-size: 13px;
+    font-family: inherit;
+  }
+
+  #sb-pkg-{{ sid }} .sbp-card-footer {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 16px;
+    border-top: 1px solid #ece7e2;
+    gap: 10px;
+  }
+  #sb-pkg-{{ sid }} .sbp-card-price {
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--sbp-text-primary, #423430);
+    background-color: #ffffff;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid #eae6e5;
+    white-space: nowrap;
+  }
+  #sb-pkg-{{ sid }} .sbp-book-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    background-color: var(--sbp-cta-bg, #423430);
+    color: var(--sbp-cta-text, #ffffff);
+    padding: 6px 6px 6px 14px;
+    border-radius: 12px;
+    text-decoration: none;
+    font-weight: 500;
+    border: none;
+    cursor: pointer;
+    gap: 12px;
+    font-size: 15px;
+    transition: filter 0.2s ease;
+  }
+  #sb-pkg-{{ sid }} .sbp-book-btn:hover {
+    filter: brightness(1.08);
+  }
+  #sb-pkg-{{ sid }} .sbp-book-btn.is-disabled {
+    opacity: 0.55;
+    pointer-events: none;
+    cursor: not-allowed;
+  }
+  #sb-pkg-{{ sid }} .sbp-book-btn-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+  #sb-pkg-{{ sid }} .sbp-book-btn:hover .sbp-book-btn-icon svg {
+    animation: sbpArrow-{{ sid }} 0.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes sbpArrow-{{ sid }} {
+    0% { transform: translate(0, 0); opacity: 1; }
+    40% { transform: translate(7px, -7px); opacity: 0; }
+    50% { transform: translate(-7px, 7px); opacity: 0; }
+    90% { transform: translate(0, 0); opacity: 1; }
+    100% { transform: translate(0, 0); opacity: 1; }
+  }
+
+  /* State & Skeleton */
+  #sb-pkg-{{ sid }} .sbp-state-box {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 32px 20px;
+    text-align: center;
+    color: #6f5f56;
+    font-size: 15px;
+    box-shadow: 0 6px 20px rgba(42, 29, 15, 0.06);
+  }
+  #sb-pkg-{{ sid }} .sbp-retry-btn {
+    margin-top: 12px;
+    background: var(--sbp-cta-bg, #423430);
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 9px 18px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  #sb-pkg-{{ sid }} .sbp-skel {
+    background: linear-gradient(90deg, #efe7dc 25%, #f7f1e9 50%, #efe7dc 75%);
+    background-size: 200% 100%;
+    animation: sbpSkel-{{ sid }} 1.4s infinite;
+  }
+  @keyframes sbpSkel-{{ sid }} {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  /* Info Popup Modal (matching consultation listing modal) */
+  #sb-pkg-{{ sid }} .sbp-popup-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(28, 20, 12, 0.56);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    backdrop-filter: blur(2px);
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-overlay.active {
+    display: flex;
+  }
+  #sb-pkg-{{ sid }} .sbp-info-popup {
+    position: relative;
+    width: 100%;
+    max-width: 820px;
+    max-height: 85vh;
+    background: #ffffff;
+    border-radius: 20px;
+    padding: 30px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-close {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    border: none;
+    background: transparent;
+    color: #423430;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-close:hover { background: rgba(66, 52, 48, 0.08); }
+  #sb-pkg-{{ sid }} .sbp-popup-header {
+    flex-shrink: 0;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #B68448;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-title {
+    margin: 0;
+    font-size: 24px;
+    line-height: 1.3;
+    font-weight: 700;
+    color: #423430;
+    padding-right: 36px;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 8px;
+    font-size: 14px;
+    color: #7d6b61;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin-top: 16px;
+    padding-right: 12px;
+    text-align: left;
+    color: #423430;
+    font-size: 15px;
+    line-height: 1.6;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0 14px;
+    font-size: 14px;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body th,
+  #sb-pkg-{{ sid }} .sbp-popup-body td {
+    padding: 9px 10px;
+    border-bottom: 1px solid #ece3d8;
+    text-align: left;
+    vertical-align: top;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body th {
+    font-weight: 700;
+    color: #423430;
+    background: #faf5ee;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar { width: 5px; }
+  #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar-thumb { background: #B68448; border-radius: 10px; }
+  #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar-track { background: #EDE5DB; border-radius: 10px; }
+  #sb-pkg-{{ sid }} .sbp-popup-footer {
+    flex-shrink: 0;
+    padding-top: 16px;
+    margin-top: 16px;
+    border-top: 1px solid #eee5da;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  @media (max-width: 1024px) {
+    #sb-pkg-{{ sid }} .sbp-container { padding: 40px 24px 48px; }
+    #sb-pkg-{{ sid }} .sbp-card { flex: 0 0 calc((100% - 22px) / 2); }
+  }
+  @media (max-width: 768px) {
+    #sb-pkg-{{ sid }} .sbp-container { padding: 28px 16px 36px; }
+    #sb-pkg-{{ sid }} .sbp-header h2,
+    #sb-pkg-{{ sid }} .sbp-subtitle { text-align: left; }
+    #sb-pkg-{{ sid }} .sbp-cards-wrapper { padding: 0; }
+    #sb-pkg-{{ sid }} .sbp-slider-nav { display: none !important; }
+    #sb-pkg-{{ sid }} .sbp-track.is-centered { justify-content: flex-start; }
+    #sb-pkg-{{ sid }} .sbp-card { flex: 0 0 88%; min-width: 270px; max-width: none; }
+    #sb-pkg-{{ sid }} .sbp-info-popup { padding: 20px; border-radius: 14px; }
+  }
+
+  /* Package Checkout Modal (MAPI Cream/Gold Theme + Side-by-Side Stripe/PayPal Cards) */
+  #sb-pkg-{{ sid }} .sbp-checkout-modal {
+    position: relative;
+    width: 100%;
+    max-width: 920px;
+    max-height: 90vh;
+    background: #FEF8F1;
+    border: 1px solid #D3A670;
+    border-radius: 26px;
+    padding: 28px 32px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 64px rgba(28, 20, 12, 0.28);
+  }
+  #sb-pkg-{{ sid }} .sbp-co-scroll {
+    overflow-y: auto;
+    padding-right: 4px;
+    margin-top: 16px;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.08fr;
+    gap: 24px;
+    align-items: start;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-box {
+    background: #FAEAD7;
+    border: 1px solid #D3A670;
+    border-radius: 18px;
+    padding: 20px 22px;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-box h4 {
+    margin: 0 0 12px;
+    font-size: 18px;
+    font-weight: 700;
+    color: #423430;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #D3A670;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-line {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 14px;
+    margin-bottom: 10px;
+    color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-line span:first-child { color: #7d6b61; }
+  #sb-pkg-{{ sid }} .sbp-co-line span:last-child { font-weight: 600; text-align: right; }
+  #sb-pkg-{{ sid }} .sbp-co-total {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin: 14px 0;
+    padding-top: 12px;
+    border-top: 1px solid #D3A670;
+    font-size: 17px;
+    font-weight: 700;
+    color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-total strong { font-size: 22px; }
+  #sb-pkg-{{ sid }} .sbp-co-field { margin-bottom: 12px; }
+  #sb-pkg-{{ sid }} .sbp-co-field label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: #423430;
+    margin-bottom: 5px;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-input {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid #D3A670;
+    border-radius: 10px;
+    background: #ffffff;
+    color: #423430;
+    font-size: 14px;
+    font-family: inherit;
+    outline: none;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-input:focus { border-color: #b68448; box-shadow: 0 0 0 2px rgba(182, 132, 72, 0.16); }
+  #sb-pkg-{{ sid }} .sbp-co-promo-row { display: flex; height: 42px; }
+  #sb-pkg-{{ sid }} .sbp-co-promo-row input { flex: 1; border-radius: 10px 0 0 10px; border-right: 0; }
+  #sb-pkg-{{ sid }} .sbp-co-promo-btn {
+    background: #b68448;
+    color: #fff;
+    border: 1px solid #b68448;
+    border-radius: 0 10px 10px 0;
+    padding: 0 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-alert {
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+    margin-bottom: 12px;
+  }
+  #sb-pkg-{{ sid }} .sbp-co-alert.err { background: #fbeae5; border: 1px solid #e6b4a8; color: #9e2412; }
+  #sb-pkg-{{ sid }} .sbp-co-alert.ok { background: #e8f4e2; border: 1px solid #a8d297; color: #20521a; }
+  #sb-pkg-{{ sid }} .sbp-gw-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin: 8px 0 14px;
+  }
+  #sb-pkg-{{ sid }} .sbp-gw-cards.is-single { grid-template-columns: minmax(0, 210px); }
+  #sb-pkg-{{ sid }} .sbp-gw-card { position: relative; display: flex; flex-direction: column; align-items: center; cursor: pointer; margin: 0; }
+  #sb-pkg-{{ sid }} .sbp-gw-card input[type="radio"] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  #sb-pkg-{{ sid }} .sbp-gw-box {
+    position: relative;
+    width: 100%;
+    min-height: 86px;
+    background: #ffffff;
+    border: 1.5px solid #D3A670;
+    border-radius: 13px;
+    padding: 14px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  #sb-pkg-{{ sid }} .sbp-gw-card.selected .sbp-gw-box {
+    background: #fffdf9;
+    border: 2px solid #b68448;
+    box-shadow: 0 0 0 2px rgba(182, 132, 72, 0.2), 0 6px 14px rgba(66, 52, 48, 0.08);
+  }
+  #sb-pkg-{{ sid }} .sbp-gw-check {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 19px;
+    height: 19px;
+    border-radius: 50%;
+    border: 1.5px solid #d9cbb9;
+    background: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #sb-pkg-{{ sid }} .sbp-gw-check svg { opacity: 0; }
+  #sb-pkg-{{ sid }} .sbp-gw-card.selected .sbp-gw-check { background: #b68448; border-color: #b68448; }
+  #sb-pkg-{{ sid }} .sbp-gw-card.selected .sbp-gw-check svg { opacity: 1; }
+  #sb-pkg-{{ sid }} .sbp-gw-logo svg { height: 22px; width: auto; display: block; }
+  #sb-pkg-{{ sid }} .sbp-gw-brands { display: flex; gap: 4px; flex-wrap: wrap; justify-content: center; }
+  #sb-pkg-{{ sid }} .sbp-gw-brands svg { height: 14px; width: auto; display: block; }
+  #sb-pkg-{{ sid }} .sbp-gw-cap { margin-top: 6px; font-size: 13px; color: #93817B; font-weight: 500; }
+  #sb-pkg-{{ sid }} .sbp-gw-card.selected .sbp-gw-cap { color: #423430; font-weight: 700; }
+  #sb-pkg-{{ sid }} .sbp-spinner {
+    width: 16px; height: 16px; border: 2px solid rgba(255,255,255,0.35); border-top-color: #fff;
+    border-radius: 50%; animation: sbpSpin-{{ sid }} 0.7s linear infinite;
+  }
+  @keyframes sbpSpin-{{ sid }} { to { transform: rotate(360deg); } }
+  @media (max-width: 780px) {
+    #sb-pkg-{{ sid }} .sbp-checkout-modal { padding: 20px 16px; border-radius: 18px; }
+    #sb-pkg-{{ sid }} .sbp-co-grid { grid-template-columns: 1fr; }
+  }
+  /* Client Auth Bar & Modal inside Packages Section */
+  #sb-pkg-{{ sid }} .sbp-auth-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    background: #fffdf9; border: 1px solid #D3A670; border-radius: 10px; padding: 9px 12px;
+    margin-bottom: 12px; font-size: 13px; color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-bar button {
+    background: none; border: none; color: #9e2412; font-size: 12.5px; font-weight: 600;
+    text-decoration: underline; cursor: pointer; padding: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-modal {
+    position: relative; width: 100%; max-width: 840px; max-height: 92vh; overflow-y: auto;
+    background: #FEF8F1; border: 1px solid #D3A670; border-radius: 22px; padding: 26px 28px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.28); color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-grid { display: grid; grid-template-columns: 1fr 1px 1.15fr; gap: 22px; align-items: start; }
+  #sb-pkg-{{ sid }} .sbp-auth-div { width: 1px; background: #e5d2ba; align-self: stretch; }
+  #sb-pkg-{{ sid }} .sbp-auth-col h4 { margin: 0 0 12px; font-size: 17px; font-weight: 700; color: #423430; }
+  #sb-pkg-{{ sid }} .sbp-pw-wrap { position: relative; }
+  #sb-pkg-{{ sid }} .sbp-pw-wrap input { padding-right: 38px; }
+  #sb-pkg-{{ sid }} .sbp-pw-eye {
+    position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+    background: none; border: none; color: #7d6b61; cursor: pointer; padding: 4px; display: flex;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-chk {
+    display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45;
+    color: #423430; margin-bottom: 9px; cursor: pointer;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-chk input { margin-top: 2px; accent-color: #b68448; width: 15px; height: 15px; flex-shrink: 0; }
+  #sb-pkg-{{ sid }} .sbp-auth-link {
+    background: none; border: none; color: #b68448; font-size: 13px; font-weight: 600;
+    text-decoration: underline; cursor: pointer; padding: 0; margin-bottom: 10px;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-btn {
+    width: 100%; margin-top: 6px; background: #423430; color: #fff; border: none; border-radius: 12px;
+    padding: 11px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  #sb-pkg-{{ sid }} .sbp-auth-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  @media (max-width: 780px) {
+    #sb-pkg-{{ sid }} .sbp-auth-modal { padding: 20px 16px; border-radius: 16px; }
+    #sb-pkg-{{ sid }} .sbp-auth-grid { grid-template-columns: 1fr; gap: 16px; }
+    #sb-pkg-{{ sid }} .sbp-auth-div { width: 100%; height: 1px; }
+  }
+</style>
+
+<section
+  id="sb-pkg-{{ sid }}"
+  class="sb-packages-wrapper"
+  data-section-id="{{ sid }}"
+  data-proxy-base="{{ proxy_base | escape }}"
+  data-booking-url="{{ booking_url | escape }}"
+  data-show-start-date="{{ section.settings.show_start_date }}"
+  data-show-included="{{ section.settings.show_included_services }}"
+  data-open-new-tab="{{ section.settings.open_in_new_tab }}"
+  data-book-label="{{ section.settings.book_button_label | escape }}"
+  data-badge-label="{{ section.settings.package_badge_label | escape }}"
+  data-included-label="{{ section.settings.included_services_label | escape }}"
+  data-starts-from-label="{{ section.settings.starts_from_label | escape }}"
+  data-free-label="{{ section.settings.free_label | escape }}"
+  data-empty-state="{{ section.settings.empty_state_text | escape }}"
+  data-error-state="{{ section.settings.error_state_text | escape }}"
+  data-prefill-name="{% if customer %}{{ customer.name | escape }}{% endif %}"
+  data-prefill-email="{% if customer %}{{ customer.email | escape }}{% endif %}"
+  data-prefill-phone="{% if customer %}{{ customer.phone | escape }}{% endif %}"
+  data-fallback-image="{% if section.settings.fallback_image != blank %}{{ section.settings.fallback_image | image_url: width: 900 }}{% endif %}"
+  style="
+    {% if section.settings.bg_image != blank %}--sbp-bg-image: url({{ section.settings.bg_image | image_url: width: 2400 }});{% endif %}
+    --sbp-bg-1: {{ section.settings.bg_color_1 }};
+    --sbp-bg-2: {{ section.settings.bg_color_2 }};
+    --sbp-banner-text: {{ section.settings.banner_text_color }};
+    --sbp-section-bg: {{ section.settings.section_bg_color }};
+    --sbp-card-bg: {{ section.settings.card_bg_color }};
+    --sbp-text-primary: {{ section.settings.text_primary_color }};
+    --sbp-cta-bg: {{ section.settings.cta_bg_color }};
+    --sbp-cta-text: {{ section.settings.cta_text_color }};
+    --sbp-badge-bg: {{ section.settings.badge_bg_color }};
+    --sbp-pad-top: {{ section.settings.padding_top }}px;
+    --sbp-pad-bottom: {{ section.settings.padding_bottom }}px;
+  "
+>
+  <div class="sbp-container">
+    <div class="sbp-header">
+      {%- if section.settings.heading != blank -%}
+        <h2>{{ section.settings.heading }}</h2>
+      {%- endif -%}
+      {%- if section.settings.subtitle != blank -%}
+        <div class="sbp-subtitle">{{ section.settings.subtitle }}</div>
+      {%- endif -%}
+    </div>
+
+    <div class="sbp-cards-wrapper">
+      <button class="sbp-slider-nav sbp-slider-nav-left" type="button" aria-label="Previous" data-sbp-prev disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      </button>
+
+      <div class="sbp-track is-centered" data-sbp-track aria-live="polite">
+        {% for i in (1..2) %}
+          <div class="sbp-card" aria-hidden="true">
+            <div class="sbp-card-img-wrap sbp-skel"></div>
+            <div class="sbp-card-content">
+              <div class="sbp-skel" style="height:22px;width:72%;border-radius:6px;margin-bottom:14px;"></div>
+              <div class="sbp-skel" style="height:16px;width:40%;border-radius:6px;margin-bottom:20px;"></div>
+              <div class="sbp-skel" style="height:56px;width:100%;border-radius:10px;margin-bottom:20px;"></div>
+              <div style="display:flex;gap:10px;margin-top:auto;">
+                <div class="sbp-skel" style="height:40px;width:82px;border-radius:10px;"></div>
+                <div class="sbp-skel" style="height:40px;flex:1;border-radius:10px;"></div>
+              </div>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+
+      <button class="sbp-slider-nav sbp-slider-nav-right" type="button" aria-label="Next" data-sbp-next disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </button>
+    </div>
+
+    <div class="sbp-state-box" data-sbp-state hidden></div>
+  </div>
+
+  <!-- Package Details Modal -->
+  <div class="sbp-popup-overlay" data-sbp-popup role="dialog" aria-modal="true">
+    <div class="sbp-info-popup">
+      <button class="sbp-popup-close" type="button" aria-label="Close" data-sbp-popup-close>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+      <div class="sbp-popup-header">
+        <h3 class="sbp-popup-title" data-sbp-popup-title>Package Details</h3>
+        <div class="sbp-popup-meta" data-sbp-popup-meta></div>
+      </div>
+      <div class="sbp-popup-body" data-sbp-popup-body></div>
+      <div class="sbp-popup-footer" data-sbp-popup-footer></div>
+    </div>
+  </div>
+
+  <!-- Package Purchase Checkout Modal -->
+  <div class="sbp-popup-overlay" data-sbp-co-overlay role="dialog" aria-modal="true">
+    <div class="sbp-checkout-modal">
+      <button class="sbp-popup-close" type="button" aria-label="Close" data-sbp-co-close>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+      <div class="sbp-popup-header">
+        <h3 class="sbp-popup-title" data-sbp-co-title>Complete Package Purchase</h3>
+        <div class="sbp-popup-meta" data-sbp-co-sub>Review your wellness program, select a start date, and choose your payment method.</div>
+      </div>
+      <div class="sbp-co-scroll">
+        <div class="sbp-co-alert err" data-sbp-co-alert hidden role="alert"></div>
+        <div class="sbp-co-grid" data-sbp-co-body>
+          <div class="sbp-co-box">
+            <h4 data-sbp-co-pkg-name>Package Summary</h4>
+            <div data-sbp-co-summary-lines></div>
+            <div class="sbp-co-total">
+              <span>Total amount:</span>
+              <strong data-sbp-co-total>$0.00</strong>
+            </div>
+            <div style="font-size:12.5px;color:#7d6b61;line-height:1.45;">
+              Your consultation credits will be activated after payment confirmation. You will receive personalized booking links by email to schedule each session at your convenience.
+            </div>
+          </div>
+
+          <div>
+            <div class="sbp-co-field">
+              <label for="sbp-name-{{ sid }}">Full Name *</label>
+              <input id="sbp-name-{{ sid }}" type="text" class="sbp-co-input" placeholder="Enter your full name" data-sbp-co-name />
+            </div>
+            <div class="sbp-co-field">
+              <label for="sbp-email-{{ sid }}">Email Address *</label>
+              <input id="sbp-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="Enter your email address" data-sbp-co-email />
+            </div>
+            <div class="sbp-co-field">
+              <label for="sbp-phone-{{ sid }}">Phone Number</label>
+              <input id="sbp-phone-{{ sid }}" type="tel" class="sbp-co-input" placeholder="Enter your phone number" data-sbp-co-phone />
+            </div>
+            <div class="sbp-co-field">
+              <label for="sbp-start-{{ sid }}">Package Start Date *</label>
+              <input id="sbp-start-{{ sid }}" type="date" class="sbp-co-input" data-sbp-co-start />
+            </div>
+            <div class="sbp-co-field">
+              <label for="sbp-coupon-{{ sid }}">Have a voucher / coupon code?</label>
+              <div class="sbp-co-promo-row">
+                <input id="sbp-coupon-{{ sid }}" type="text" class="sbp-co-input" placeholder="Enter coupon code" data-sbp-co-coupon />
+                <button type="button" class="sbp-co-promo-btn" data-sbp-co-apply>Apply</button>
+              </div>
+              <div style="font-size:12.5px;margin-top:5px;" data-sbp-co-coupon-msg hidden></div>
+            </div>
+            <div class="sbp-auth-bar" data-sbp-auth-bar hidden></div>
+            <div data-sbp-co-gateways></div>
+            <button type="button" class="sbp-book-btn" style="width:100%;padding:10px 10px 10px 18px;" data-sbp-co-submit>
+              <span data-sbp-co-submit-text>Proceed to Payment</span>
+              <span class="sbp-book-btn-icon" data-sbp-co-submit-icon aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+              </span>
+            </button>
+          </div>
+        </div>
+        <div data-sbp-co-confirm hidden style="text-align:center;padding:18px 10px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Package Client Sign In / Sign Up Modal -->
+  <div class="sbp-popup-overlay" style="z-index:1000000;" data-sbp-auth-overlay role="dialog" aria-modal="true">
+    <div class="sbp-auth-modal">
+      <button class="sbp-popup-close" type="button" aria-label="Close" data-sbp-auth-close>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+      <div class="sbp-popup-header">
+        <h3 class="sbp-popup-title">Sign In or Create Account</h3>
+        <div class="sbp-popup-meta">Please sign in or register before proceeding to payment. Your package, start date, and coupon are saved.</div>
+      </div>
+      <div class="sbp-co-alert err" data-sbp-auth-alert hidden role="alert"></div>
+      <div class="sbp-auth-grid">
+        <div class="sbp-auth-col">
+          <h4>Existing clients: please sign in here</h4>
+          <form data-sbp-signin-form novalidate>
+            <div class="sbp-co-field">
+              <label for="sbp-li-email-{{ sid }}">E-mail:</label>
+              <input id="sbp-li-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="E-mail" data-sbp-li-email required />
+            </div>
+            <div class="sbp-co-field">
+              <label for="sbp-li-pw-{{ sid }}">Password</label>
+              <div class="sbp-pw-wrap">
+                <input id="sbp-li-pw-{{ sid }}" type="password" class="sbp-co-input" placeholder="Password" data-sbp-li-pw required />
+                <button type="button" class="sbp-pw-eye" aria-label="Show password" data-sbp-pw-toggle="sbp-li-pw-{{ sid }}">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+              </div>
+            </div>
+            <button type="button" class="sbp-auth-link" data-sbp-remind-toggle>Remind password</button>
+            <div style="background:#fff9ef;border:1px solid #e5d2ba;border-radius:10px;padding:10px;margin-bottom:10px;" data-sbp-remind-box hidden>
+              <input type="email" class="sbp-co-input" placeholder="Enter your registered email" data-sbp-rem-email style="margin-bottom:8px;" />
+              <button type="button" class="sbp-auth-btn" style="background:#b68448;padding:8px 12px;" data-sbp-rem-submit>Send Password Recovery Email</button>
+            </div>
+            <label class="sbp-auth-chk"><input type="checkbox" data-sbp-li-remember /><span>Remember me (Cookies used)</span></label>
+            <button type="submit" class="sbp-auth-btn" data-sbp-li-submit>Sign in and continue</button>
+          </form>
+        </div>
+        <div class="sbp-auth-div" aria-hidden="true"></div>
+        <div class="sbp-auth-col">
+          <h4>New clients: please sign up here</h4>
+          <form data-sbp-signup-form novalidate>
+            <div class="sbp-co-field"><label for="sbp-su-name-{{ sid }}">Name: <span style="color:#c4302b;">*</span></label><input id="sbp-su-name-{{ sid }}" type="text" class="sbp-co-input" placeholder="Name" data-sbp-su-name required /></div>
+            <div class="sbp-co-field"><label for="sbp-su-email-{{ sid }}">E-mail: <span style="color:#c4302b;">*</span></label><input id="sbp-su-email-{{ sid }}" type="email" class="sbp-co-input" placeholder="E-mail" data-sbp-su-email required /></div>
+            <div class="sbp-co-field"><label for="sbp-su-phone-{{ sid }}">Phone: <span style="color:#c4302b;">*</span></label><input id="sbp-su-phone-{{ sid }}" type="tel" class="sbp-co-input" placeholder="+1 (555) 000-0000" data-sbp-su-phone required /></div>
+            <div class="sbp-co-field">
+              <label for="sbp-su-pw-{{ sid }}">Password <span style="color:#c4302b;">*</span></label>
+              <div class="sbp-pw-wrap">
+                <input id="sbp-su-pw-{{ sid }}" type="password" class="sbp-co-input" placeholder="Create password (min. 6 chars)" data-sbp-su-pw required />
+                <button type="button" class="sbp-pw-eye" aria-label="Show password" data-sbp-pw-toggle="sbp-su-pw-{{ sid }}">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+              </div>
+            </div>
+            <label class="sbp-auth-chk"><input type="checkbox" data-sbp-su-terms required /><span>I agree with <strong data-sbp-company-name>our</strong> Terms &amp; Conditions <span style="color:#c4302b;">*</span></span></label>
+            <label class="sbp-auth-chk"><input type="checkbox" data-sbp-su-cancel required /><span>I agree with cancellation policy <span style="color:#c4302b;">*</span></span></label>
+            <label class="sbp-auth-chk"><input type="checkbox" data-sbp-su-promo /><span>Subscribe to be one of first to receive our promotions, cool offers and get other relevant information.</span></label>
+            <button type="submit" class="sbp-auth-btn" data-sbp-su-submit>Sign up and continue</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  const root = document.getElementById('sb-pkg-{{ sid }}');
+  if (!root || root.dataset.sbInit === '1') return;
+  root.dataset.sbInit = '1';
+
+  const SIMPLYBOOK_IMG_HOST = 'https://user-api.simplybook.me';
+  const proxyBase = (root.dataset.proxyBase || '/apps/booking').replace(/\/$/, '');
+  const bookingUrl = root.dataset.bookingUrl || '/pages/booking-appointment';
+  const showStartDate = root.dataset.showStartDate === 'true';
+  const showIncluded = root.dataset.showIncluded === 'true';
+  const openNewTab = root.dataset.openNewTab === 'true';
+  const fallbackImage = root.dataset.fallbackImage || '';
+
+  const labels = {
+    book: root.dataset.bookLabel || 'Book Now',
+    badge: root.dataset.badgeLabel || 'Package',
+    included: root.dataset.includedLabel || "What's Included",
+    startsFrom: root.dataset.startsFromLabel || 'Starts from',
+    free: root.dataset.freeLabel || 'Free',
+    empty: root.dataset.emptyState || 'No packages are currently available.',
+    error: root.dataset.errorState || 'We are unable to load packages right now. Please try again shortly.'
+  };
+
+  const trackEl = root.querySelector('[data-sbp-track]');
+  const prevBtn = root.querySelector('[data-sbp-prev]');
+  const nextBtn = root.querySelector('[data-sbp-next]');
+  const stateEl = root.querySelector('[data-sbp-state]');
+  const popupEl = root.querySelector('[data-sbp-popup]');
+  const popupTitleEl = root.querySelector('[data-sbp-popup-title]');
+  const popupMetaEl = root.querySelector('[data-sbp-popup-meta]');
+  const popupBodyEl = root.querySelector('[data-sbp-popup-body]');
+  const popupFooterEl = root.querySelector('[data-sbp-popup-footer]');
+
+  let packagesList = [];
+  let defaultStartDate = '';
+  let paymentProviders = { stripe: { configured: false }, paypal: { configured: false } };
+
+  const coOverlay = root.querySelector('[data-sbp-co-overlay]');
+  const coAlert = root.querySelector('[data-sbp-co-alert]');
+  const coBody = root.querySelector('[data-sbp-co-body]');
+  const coConfirm = root.querySelector('[data-sbp-co-confirm]');
+  const coPkgName = root.querySelector('[data-sbp-co-pkg-name]');
+  const coLines = root.querySelector('[data-sbp-co-summary-lines]');
+  const coTotal = root.querySelector('[data-sbp-co-total]');
+  const coName = root.querySelector('[data-sbp-co-name]');
+  const coEmail = root.querySelector('[data-sbp-co-email]');
+  const coPhone = root.querySelector('[data-sbp-co-phone]');
+  const coStart = root.querySelector('[data-sbp-co-start]');
+  const coCoupon = root.querySelector('[data-sbp-co-coupon]');
+  const coApplyBtn = root.querySelector('[data-sbp-co-apply]');
+  const coCouponMsg = root.querySelector('[data-sbp-co-coupon-msg]');
+  const coGateways = root.querySelector('[data-sbp-co-gateways]');
+  const coSubmit = root.querySelector('[data-sbp-co-submit]');
+  const coSubmitText = root.querySelector('[data-sbp-co-submit-text]');
+  const coSubmitIcon = root.querySelector('[data-sbp-co-submit-icon]');
+  const defaultCoIconHtml = coSubmitIcon ? coSubmitIcon.innerHTML : '';
+  const pkgAuthBar = root.querySelector('[data-sbp-auth-bar]');
+  const pkgAuthOverlay = root.querySelector('[data-sbp-auth-overlay]');
+  const pkgAuthAlert = root.querySelector('[data-sbp-auth-alert]');
+  const pkgSigninForm = root.querySelector('[data-sbp-signin-form]');
+  const pkgSignupForm = root.querySelector('[data-sbp-signup-form]');
+  const pkgCompanyNameEl = root.querySelector('[data-sbp-company-name]');
+
+  const CLIENT_TOKEN_KEY = 'sb_client_session_token';
+  const PKG_DRAFT_KEY = 'sb_pkg_pending_state_v1';
+  const pkgAuth = { checked: false, authenticated: false, companyName: '', client: null, token: '' };
+
+  function getStoredClientToken() {
+    try { return window.localStorage.getItem(CLIENT_TOKEN_KEY) || window.sessionStorage.getItem(CLIENT_TOKEN_KEY) || ''; } catch { return pkgAuth.token || ''; }
+  }
+  function saveClientToken(token, rememberMe) {
+    pkgAuth.token = token || '';
+    try {
+      window.localStorage.removeItem(CLIENT_TOKEN_KEY);
+      window.sessionStorage.removeItem(CLIENT_TOKEN_KEY);
+      if (token) (rememberMe ? window.localStorage : window.sessionStorage).setItem(CLIENT_TOKEN_KEY, token);
+    } catch {}
+  }
+  function pkgAuthHeaders(extra = {}) {
+    const tok = pkgAuth.token || getStoredClientToken();
+    return { Accept: 'application/json', ...(tok ? { 'X-Client-Session': tok } : {}), ...extra };
+  }
+  function renderPkgAuthBar() {
+    if (!pkgAuthBar) return;
+    if (pkgAuth.authenticated && pkgAuth.client) {
+      pkgAuthBar.innerHTML = `<span>Signed in as <strong>${escapeHtml(pkgAuth.client.name || pkgAuth.client.email)}</strong> (${escapeHtml(pkgAuth.client.email)})</span><button type="button" data-sbp-signout>Sign out</button>`;
+      pkgAuthBar.hidden = false;
+      const b = pkgAuthBar.querySelector('[data-sbp-signout]');
+      if (b) b.addEventListener('click', () => {
+        saveClientToken('', false);
+        pkgAuth.authenticated = false;
+        pkgAuth.client = null;
+        renderPkgAuthBar();
+        fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+      });
+    } else {
+      pkgAuthBar.hidden = true;
+      pkgAuthBar.innerHTML = '';
+    }
+  }
+  function showPkgAuthAlert(type, msg) {
+    if (!msg) { pkgAuthAlert.hidden = true; pkgAuthAlert.textContent = ''; return; }
+    pkgAuthAlert.className = `sbp-co-alert ${type === 'ok' ? 'ok' : 'err'}`;
+    if (type === 'ok') pkgAuthAlert.style.cssText = 'background:#eef7eb;border:1px solid #96c788;color:#20521a;';
+    else pkgAuthAlert.style.cssText = '';
+    pkgAuthAlert.textContent = msg;
+    pkgAuthAlert.hidden = false;
+  }
+  async function refreshPkgClientSession() {
+    try {
+      const res = await fetch(`${proxyBase}/client/session`, { headers: pkgAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
+      const json = await parseJsonSafely(res);
+      if (json && json.success) {
+        pkgAuth.checked = true;
+        pkgAuth.authenticated = Boolean(json.authenticated && json.client);
+        pkgAuth.companyName = json.companyName || '';
+        pkgAuth.client = json.client || null;
+        if (!pkgAuth.authenticated) saveClientToken('', false);
+        if (pkgCompanyNameEl && json.companyName) pkgCompanyNameEl.textContent = json.companyName;
+        renderPkgAuthBar();
+      }
+    } catch {}
+    return pkgAuth;
+  }
+  function openPkgAuthModal() {
+    showPkgAuthAlert(null, '');
+    const liEm = root.querySelector('[data-sbp-li-email]');
+    const suNm = root.querySelector('[data-sbp-su-name]');
+    const suEm = root.querySelector('[data-sbp-su-email]');
+    const suPh = root.querySelector('[data-sbp-su-phone]');
+    if (liEm && !liEm.value && coEmail.value) liEm.value = coEmail.value.trim();
+    if (suNm && !suNm.value && coName.value) suNm.value = coName.value.trim();
+    if (suEm && !suEm.value && coEmail.value) suEm.value = coEmail.value.trim();
+    if (suPh && !suPh.value && coPhone.value) suPh.value = coPhone.value.trim();
+    pkgAuthOverlay.classList.add('active');
+  }
+  function closePkgAuthModal() {
+    pkgAuthOverlay.classList.remove('active');
+  }
+
+  const GW_SVGS = {
+    check: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 8.5 6.5 12 13 4.5"></polyline></svg>',
+    stripeLogo: '<svg viewBox="0 0 60 25" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stripe"><path fill="#635BFF" fill-rule="evenodd" d="M59.64 14.28h-8.06c.19 1.93 1.6 2.55 3.2 2.55 1.64 0 2.96-.37 4.05-.95v3.32a8.33 8.33 0 0 1-4.56 1.1c-4.01 0-6.83-2.5-6.83-7.48 0-4.19 2.39-7.52 6.3-7.52 3.92 0 5.96 3.28 5.96 7.5 0 .4-.04 1.26-.06 1.48zm-5.92-5.62c-1.03 0-2.17.73-2.17 2.58h4.25c0-1.85-1.07-2.58-2.08-2.58zM40.95 20.3c-1.44 0-2.32-.6-2.9-1.04l-.02 4.63-4.12.87V5.57h3.76l.08 1.02a4.7 4.7 0 0 1 3.23-1.29c2.9 0 5.62 2.6 5.62 7.4 0 5.23-2.7 7.6-5.65 7.6zM40 8.95c-.95 0-1.54.34-1.97.81l.02 6.12c.4.44.98.78 1.95.78 1.52 0 2.54-1.65 2.54-3.87 0-2.15-1.04-3.84-2.54-3.84zM28.24 5.57h4.13v14.44h-4.13V5.57zm0-4.7L32.37 0v3.36l-4.13.88V.88zm-4.32 9.35v9.79H19.8V5.57h3.7l.12 1.22c1-1.77 3.07-1.41 3.62-1.22v3.79c-.52-.17-2.29-.43-3.32.86zm-8.55 4.72c0 2.43 2.6 1.68 3.12 1.46v3.36c-.55.3-1.54.54-2.89.54a4.15 4.15 0 0 1-4.27-4.24l.01-13.17 4.02-.86v3.54h3.14V9.1h-3.13v5.85zm-4.91.7c0 2.97-2.31 4.66-5.73 4.66a11.2 11.2 0 0 1-4.46-.93v-3.93c1.38.75 3.1 1.31 4.46 1.31.92 0 1.53-.24 1.53-1C6.26 13.77 0 14.51 0 9.95 0 7.04 2.28 5.3 5.62 5.3c1.36 0 2.72.2 4.09.75v3.88a9.23 9.23 0 0 0-4.1-1.06c-.86 0-1.44.25-1.44.9 0 1.85 6.29.97 6.29 5.88z"/></svg>',
+    paypalLogo: '<svg viewBox="0 0 101 26" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PayPal"><path fill="#003087" d="M18.92 3.12C17.85 1.9 15.92 1.4 13.45 1.4H6.1c-.52 0-.96.38-1.04.89L2.04 21.48c-.06.38.23.73.62.73h4.49l1.13-7.15-.03.22c.08-.51.52-.89 1.04-.89h2.17c4.26 0 7.6-1.73 8.58-6.74.03-.15.05-.3.07-.44.29-1.85 0-3.11-1.19-4.09z"/><path fill="#0070BA" d="M20.11 7.21c-.02.14-.04.29-.07.44-.98 5.01-4.32 6.74-8.58 6.74H9.29c-.52 0-.96.38-1.04.89l-1.41 8.93c-.05.33.2.63.54.63h3.79c.45 0 .84-.33.91-.78l.04-.2.72-4.58.05-.25c.07-.45.46-.78.91-.78h.57c3.72 0 6.64-1.51 7.49-5.89.36-1.83.17-3.36-.77-4.43-.28-.32-.64-.59-1.06-.82z"/><path fill="#001C64" d="M19.16 6.83a7.9 7.9 0 0 0-.98-.22 12.6 12.6 0 0 0-2-.15h-6.06a.92.92 0 0 0-.91.78L7.92 15.4l-.04.24c.08-.51.52-.89 1.04-.89h2.17c4.26 0 7.6-1.73 8.58-6.74.03-.15.05-.3.07-.44-.18-.28-.38-.52-.58-.74z"/><text x="27" y="19" fill="#003087" font-family="DM Sans, Arial, sans-serif" font-size="16" font-weight="800">Pay</text><text x="56" y="19" fill="#0079C1" font-family="DM Sans, Arial, sans-serif" font-size="16" font-weight="800">Pal</text></svg>',
+    brands: '<svg viewBox="0 0 28 18"><rect width="28" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><circle cx="11.2" cy="9" r="5" fill="#EB001B"/><circle cx="16.8" cy="9" r="5" fill="#F79E1B"/><path d="M14 5.15a5 5 0 0 0 0 7.7 5 5 0 0 0 0-7.7z" fill="#FF5F00"/></svg><svg viewBox="0 0 30 18"><rect width="30" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><text x="15" y="12.5" text-anchor="middle" fill="#1A1F71" font-family="Arial,sans-serif" font-size="9.5" font-weight="800" font-style="italic">VISA</text></svg><svg viewBox="0 0 32 18"><rect width="32" height="18" rx="2.5" fill="#2E77BC"/><text x="16" y="12" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-size="7.5" font-weight="800">AMEX</text></svg><svg viewBox="0 0 30 18"><rect width="30" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><path d="M18 18h9.5a2.5 2.5 0 0 0 2.5-2.5V9.5L18 18z" fill="#F47216"/><circle cx="15" cy="9" r="3.4" fill="#F47216"/></svg>'
+  };
+
+  const coState = {
+    pkg: null,
+    startDate: '',
+    appliedCoupon: null,
+    selectedGateway: null,
+    isSubmitting: false,
+    idempotencyKey: null
+  };
+
+  function calcExpiryIso(startIso, duration, durationType) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startIso || ''))) return '';
+    const [y, m, d] = startIso.split('-').map(Number);
+    const num = Math.max(1, parseInt(duration, 10) || 1);
+    const unit = String(durationType || 'month').toLowerCase().replace(/s$/, '');
+    let endUtc;
+    if (unit === 'month') {
+      const totM = (m - 1) + num;
+      const ty = y + Math.floor(totM / 12);
+      const tm = totM % 12;
+      const maxD = new Date(Date.UTC(ty, tm + 1, 0)).getUTCDate();
+      endUtc = new Date(Date.UTC(ty, tm, Math.min(d, maxD) - 1));
+    } else if (unit === 'year') {
+      const ty = y + num;
+      const maxD = new Date(Date.UTC(ty, m, 0)).getUTCDate();
+      endUtc = new Date(Date.UTC(ty, m - 1, Math.min(d, maxD) - 1));
+    } else if (unit === 'week') {
+      endUtc = new Date(Date.UTC(y, m - 1, d + num * 7 - 1));
+    } else {
+      endUtc = new Date(Date.UTC(y, m - 1, d + num - 1));
+    }
+    return `${endUtc.getUTCFullYear()}-${String(endUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(endUtc.getUTCDate()).padStart(2, '0')}`;
+  }
+
+  async function parseJsonSafely(res) {
+    try { return JSON.parse(await res.text()); } catch { return null; }
+  }
+
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeHtml(dirty) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(dirty || ''), 'text/html');
+    const allowed = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'B', 'STRONG', 'I', 'EM', 'DIV', 'SPAN', 'H3', 'H4', 'H5', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD']);
+    function clean(node) {
+      Array.from(node.childNodes).forEach((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          if (!allowed.has(child.tagName)) {
+            child.replaceWith(doc.createTextNode(child.textContent || ''));
+            return;
+          }
+          Array.from(child.attributes).forEach((a) => child.removeAttribute(a.name));
+          clean(child);
+        } else if (child.nodeType !== Node.TEXT_NODE) {
+          child.remove();
+        }
+      });
+    }
+    clean(doc.body);
+    return doc.body.innerHTML;
+  }
+
+  function stripPlainText(html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(html || '');
+    return (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function resolveImageUrl(pkg) {
+    if (pkg._imageUrl) return pkg._imageUrl;
+    const path = pkg.picture_path || pkg.picture_preview || pkg.picture_large || '';
+    if (path) {
+      const p = String(path).trim();
+      return /^https?:\/\//i.test(p) ? p : SIMPLYBOOK_IMG_HOST + (p.startsWith('/') ? p : '/' + p);
+    }
+    return fallbackImage || '';
+  }
+
+  function formatPrice(amount, currency, hasValidPrice) {
+    if (hasValidPrice === false || amount === null || amount === undefined) return 'Price unavailable';
+    const num = Number(amount);
+    if (!Number.isFinite(num) || num < 0) return 'Price unavailable';
+    if (num === 0) return labels.free;
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency: (currency || 'USD').toUpperCase(),
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      }).format(num);
+    } catch {
+      return `${(currency || 'USD').toUpperCase()} ${num.toFixed(2)}`;
+    }
+  }
+
+  function buildPurchaseHref(pkg, startDate) {
+    if (pkg._bookable === false) return '';
+    if (pkg._itemType === 'service') {
+      const sep = bookingUrl.includes('?') ? '&' : '?';
+      return `${bookingUrl}${sep}service_id=${encodeURIComponent(pkg.id)}&title=${encodeURIComponent(pkg.name || '')}`;
+    }
+    const chosenDate = startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? startDate : defaultStartDate;
+    if (pkg._purchaseUrlBase && chosenDate) {
+      return `${pkg._purchaseUrlBase}/${chosenDate}/`;
+    }
+    if (pkg._purchaseUrl) return pkg._purchaseUrl;
+    return '';
+  }
+
+  function renderCheckoutModal() {
+    const pkg = coState.pkg;
+    if (!pkg) return;
+    const base = Number(pkg._price ?? 0);
+    const tax = Number(pkg._taxAmount ?? 0);
+    const disc = coState.appliedCoupon ? Number(coState.appliedCoupon.discountAmount || 0) : 0;
+    const finalAmt = Math.max(0, Number((base + tax - disc).toFixed(2)));
+    const expiry = calcExpiryIso(coState.startDate, pkg.duration, pkg.durationType);
+    const included = Array.isArray(pkg._includedServices) ? pkg._includedServices : [];
+
+    coPkgName.textContent = pkg.name;
+    coLines.innerHTML = [
+      `<div class="sbp-co-line"><span>Duration:</span><span>${escapeHtml(pkg._validity || '-')}</span></div>`,
+      `<div class="sbp-co-line"><span>Start Date:</span><span>${escapeHtml(coState.startDate)}</span></div>`,
+      `<div class="sbp-co-line"><span>Valid Through:</span><span>${escapeHtml(expiry)}</span></div>`,
+      ...included.map((s) => `<div class="sbp-co-line"><span>${escapeHtml(s.name)}:</span><span>${escapeHtml(s.qty)} session(s)</span></div>`),
+      `<div class="sbp-co-line"><span>Price:</span><span>${escapeHtml(formatPrice(base, pkg._currency, pkg._hasValidPrice))}</span></div>`,
+      tax > 0 ? `<div class="sbp-co-line"><span>Tax:</span><span>${escapeHtml(formatPrice(tax, pkg._currency, true))}</span></div>` : '',
+      disc > 0 ? `<div class="sbp-co-line"><span>Coupon (${escapeHtml(coState.appliedCoupon.code)}):</span><span style="color:#20521a;">-${escapeHtml(formatPrice(disc, pkg._currency, true))}</span></div>` : ''
+    ].join('');
+
+    coTotal.textContent = formatPrice(finalAmt, pkg._currency, pkg._hasValidPrice);
+
+    const stripeOk = Boolean(paymentProviders?.stripe?.configured);
+    const paypalOk = Boolean(paymentProviders?.paypal?.configured);
+
+    if (finalAmt === 0) {
+      coState.selectedGateway = 'free';
+      coGateways.innerHTML = '<div class="sbp-co-alert ok">No payment required. Click below to activate your package immediately.</div>';
+      coSubmitText.textContent = 'Activate Package';
+      coSubmit.disabled = coState.isSubmitting;
+      return;
+    }
+
+    if (!stripeOk && !paypalOk) {
+      coState.selectedGateway = null;
+      coGateways.innerHTML = '<div class="sbp-co-alert err">Online payment is currently unavailable. Please check back shortly.</div>';
+      coSubmitText.textContent = 'Proceed to Payment';
+      coSubmit.disabled = true;
+      return;
+    }
+
+    if (!coState.selectedGateway || coState.selectedGateway === 'free' || (coState.selectedGateway === 'stripe' && !stripeOk) || (coState.selectedGateway === 'paypal' && !paypalOk)) {
+      coState.selectedGateway = stripeOk ? 'stripe' : 'paypal';
+    }
+
+    const cards = [];
+    if (stripeOk) {
+      const sel = coState.selectedGateway === 'stripe';
+      cards.push(`<label class="sbp-gw-card${sel ? ' selected' : ''}"><input type="radio" name="sbpGw-{{ sid }}" value="stripe"${sel ? ' checked' : ''} /><span class="sbp-gw-box"><span class="sbp-gw-check">${GW_SVGS.check}</span><span class="sbp-gw-logo">${GW_SVGS.stripeLogo}</span><span class="sbp-gw-brands">${GW_SVGS.brands}</span></span><span class="sbp-gw-cap">Stripe</span></label>`);
+    }
+    if (paypalOk) {
+      const sel = coState.selectedGateway === 'paypal';
+      cards.push(`<label class="sbp-gw-card${sel ? ' selected' : ''}"><input type="radio" name="sbpGw-{{ sid }}" value="paypal"${sel ? ' checked' : ''} /><span class="sbp-gw-box"><span class="sbp-gw-check">${GW_SVGS.check}</span><span class="sbp-gw-logo">${GW_SVGS.paypalLogo}</span><span class="sbp-gw-brands">${GW_SVGS.brands}</span></span><span class="sbp-gw-cap">PayPal</span></label>`);
+    }
+
+    coGateways.innerHTML = `<div style="font-size:13px;font-weight:600;color:#423430;margin-bottom:4px;">Payment method</div><div class="sbp-gw-cards${cards.length === 1 ? ' is-single' : ''}">${cards.join('')}</div>`;
+    coGateways.querySelectorAll('input[type="radio"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        coState.selectedGateway = r.value;
+        coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        coGateways.querySelectorAll('.sbp-gw-card').forEach((c) => c.classList.toggle('selected', c.querySelector('input').checked));
+      });
+    });
+
+    coSubmitText.textContent = 'Proceed to Payment';
+    coSubmit.disabled = coState.isSubmitting;
+  }
+
+  function openCheckoutModal(pkg, chosenDate) {
+    closePopup();
+    coState.pkg = pkg;
+    coState.startDate = (chosenDate && /^\d{4}-\d{2}-\d{2}$/.test(chosenDate)) ? chosenDate : defaultStartDate;
+    coState.appliedCoupon = null;
+    coState.isSubmitting = false;
+    coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    coAlert.hidden = true;
+    coBody.hidden = false;
+    coConfirm.hidden = true;
+    coName.value = coName.value || root.dataset.prefillName || '';
+    coEmail.value = coEmail.value || root.dataset.prefillEmail || '';
+    coPhone.value = coPhone.value || root.dataset.prefillPhone || '';
+    coStart.min = defaultStartDate;
+    coStart.value = coState.startDate;
+    coCoupon.value = '';
+    coCouponMsg.hidden = true;
+    if (coSubmitIcon) coSubmitIcon.innerHTML = defaultCoIconHtml;
+
+    renderCheckoutModal();
+    coOverlay.classList.add('active');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeCheckoutModal() {
+    coOverlay.classList.remove('active');
+    document.body.style.overflow = '';
+  }
+
+  root.querySelector('[data-sbp-co-close]').addEventListener('click', closeCheckoutModal);
+  coOverlay.addEventListener('click', (e) => { if (e.target === coOverlay) closeCheckoutModal(); });
+  coStart.addEventListener('change', () => {
+    coState.startDate = coStart.value || defaultStartDate;
+    coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    renderCheckoutModal();
+  });
+
+  coApplyBtn.addEventListener('click', async () => {
+    const code = coCoupon.value.trim();
+    if (!code) { coState.appliedCoupon = null; coCouponMsg.hidden = true; renderCheckoutModal(); return; }
+    coApplyBtn.disabled = true;
+    try {
+      const qs = new URLSearchParams({ code, packageId: String(coState.pkg.id) });
+      const res = await fetch(`${proxyBase}/packages/validate-coupon?${qs.toString()}`, { cache: 'no-store', headers: { Accept: 'application/json' } });
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json || !json.success || !json.discount) {
+        coState.appliedCoupon = null;
+        coCouponMsg.style.color = '#9e2412';
+        coCouponMsg.textContent = (json && json.error) || 'Invalid coupon code.';
+        coCouponMsg.hidden = false;
+      } else {
+        coState.appliedCoupon = json.discount;
+        coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        coCouponMsg.style.color = '#20521a';
+        coCouponMsg.textContent = `Coupon ${json.discount.code} applied!`;
+        coCouponMsg.hidden = false;
+      }
+      renderCheckoutModal();
+    } catch {
+      coCouponMsg.style.color = '#9e2412';
+      coCouponMsg.textContent = 'Unable to validate coupon right now.';
+      coCouponMsg.hidden = false;
+    } finally {
+      coApplyBtn.disabled = false;
+    }
+  });
+
+  root.querySelectorAll('[data-sbp-pw-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = document.getElementById(btn.dataset.sbpPwToggle);
+      if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+    });
+  });
+  root.querySelector('[data-sbp-auth-close]').addEventListener('click', closePkgAuthModal);
+  pkgAuthOverlay.addEventListener('click', (e) => { if (e.target === pkgAuthOverlay) closePkgAuthModal(); });
+  root.querySelector('[data-sbp-remind-toggle]').addEventListener('click', () => {
+    const box = root.querySelector('[data-sbp-remind-box]');
+    box.hidden = !box.hidden;
+    const rem = root.querySelector('[data-sbp-rem-email]');
+    if (!box.hidden && rem && !rem.value) rem.value = root.querySelector('[data-sbp-li-email]').value.trim() || coEmail.value.trim();
+  });
+  root.querySelector('[data-sbp-rem-submit]').addEventListener('click', async () => {
+    const btn = root.querySelector('[data-sbp-rem-submit]');
+    const email = (root.querySelector('[data-sbp-rem-email]').value || root.querySelector('[data-sbp-li-email]').value || '').trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showPkgAuthAlert('err', 'Please enter a valid email address.'); return; }
+    btn.disabled = true;
+    try {
+      const res = await fetch(`${proxyBase}/client/remind-password`, { method: 'POST', credentials: 'same-origin', headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ email }) });
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json || !json.success) throw new Error((json && json.error) || 'Could not send recovery email.');
+      showPkgAuthAlert('ok', json.message || `Password recovery sent to ${email}.`);
+    } catch (e) { showPkgAuthAlert('err', e.message); }
+    finally { btn.disabled = false; }
+  });
+
+  async function onPkgAuthSuccess(json, rememberMe) {
+    if (json.clientSessionToken) saveClientToken(json.clientSessionToken, rememberMe);
+    pkgAuth.checked = true;
+    pkgAuth.authenticated = true;
+    pkgAuth.client = json.client || null;
+    if (json.client) {
+      if (!coName.value && json.client.name) coName.value = json.client.name;
+      if (!coEmail.value && json.client.email) coEmail.value = json.client.email;
+      if (!coPhone.value && json.client.phone) coPhone.value = json.client.phone;
+    }
+    renderPkgAuthBar();
+    if (json.shopifyCustomer?.multipassUrl && coState.pkg) {
+      try {
+        window.sessionStorage.setItem(PKG_DRAFT_KEY, JSON.stringify({
+          ts: Date.now(), autoResume: true, packageId: String(coState.pkg.id),
+          startDate: coStart.value || defaultStartDate, name: coName.value.trim(),
+          email: coEmail.value.trim(), phone: coPhone.value.trim(),
+          appliedCoupon: coState.appliedCoupon, selectedGateway: coState.selectedGateway, idempotencyKey: coState.idempotencyKey
+        }));
+      } catch {}
+      window.location.href = json.shopifyCustomer.multipassUrl;
+      return;
+    }
+    closePkgAuthModal();
+    await executePackageCheckout();
+  }
+
+  pkgSigninForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showPkgAuthAlert(null, '');
+    const email = root.querySelector('[data-sbp-li-email]').value.trim();
+    const password = root.querySelector('[data-sbp-li-pw]').value;
+    const rememberMe = Boolean(root.querySelector('[data-sbp-li-remember]')?.checked);
+    if (!email || !password) { showPkgAuthAlert('err', 'Please enter your email and password.'); return; }
+    const btn = root.querySelector('[data-sbp-li-submit]');
+    btn.disabled = true; btn.textContent = 'Signing in...';
+    try {
+      const res = await fetch(`${proxyBase}/client/login`, { method: 'POST', credentials: 'same-origin', headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ email, password, rememberMe, returnTo: `${window.location.pathname}${window.location.search}` }) });
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json || !json.success) throw new Error((json && json.error) || 'Invalid email or password.');
+      root.querySelector('[data-sbp-li-pw]').value = '';
+      await onPkgAuthSuccess(json, rememberMe);
+    } catch (err) { showPkgAuthAlert('err', err.message); }
+    finally { btn.disabled = false; btn.textContent = 'Sign in and continue'; }
+  });
+
+  pkgSignupForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showPkgAuthAlert(null, '');
+    const name = root.querySelector('[data-sbp-su-name]').value.trim();
+    const email = root.querySelector('[data-sbp-su-email]').value.trim();
+    const phone = root.querySelector('[data-sbp-su-phone]').value.trim();
+    const password = root.querySelector('[data-sbp-su-pw]').value;
+    const acceptTerms = Boolean(root.querySelector('[data-sbp-su-terms]')?.checked);
+    const acceptCancellation = Boolean(root.querySelector('[data-sbp-su-cancel]')?.checked);
+    const subscribeMarketing = Boolean(root.querySelector('[data-sbp-su-promo]')?.checked);
+    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showPkgAuthAlert('err', 'Please enter your full name and a valid email address.'); return; }
+    if (!phone || phone.replace(/\D/g, '').length < 7) { showPkgAuthAlert('err', 'Please enter a valid phone number.'); return; }
+    if (!password || password.length < 6) { showPkgAuthAlert('err', 'Password must be at least 6 characters.'); return; }
+    if (!acceptTerms || !acceptCancellation) { showPkgAuthAlert('err', 'Please agree to the Terms & Conditions and Cancellation Policy.'); return; }
+    const btn = root.querySelector('[data-sbp-su-submit]');
+    btn.disabled = true; btn.textContent = 'Creating account...';
+    try {
+      const res = await fetch(`${proxyBase}/client/register`, { method: 'POST', credentials: 'same-origin', headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ name, email, phone, password, acceptTerms, acceptCancellation, subscribeMarketing, rememberMe: true, returnTo: `${window.location.pathname}${window.location.search}` }) });
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json || !json.success) throw new Error((json && json.error) || 'Registration failed.');
+      root.querySelector('[data-sbp-su-pw]').value = '';
+      await onPkgAuthSuccess(json, true);
+    } catch (err) { showPkgAuthAlert('err', err.message); }
+    finally { btn.disabled = false; btn.textContent = 'Sign up and continue'; }
+  });
+
+  async function executePackageCheckout() {
+    if (coState.isSubmitting || !coState.pkg) return;
+    coAlert.hidden = true;
+    const name = coName.value.trim();
+    const email = coEmail.value.trim();
+    const phone = coPhone.value.trim();
+    const startDate = coStart.value || defaultStartDate;
+
+    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      coAlert.textContent = 'Please enter your full name and a valid email address.';
+      coAlert.hidden = false;
+      return;
+    }
+
+    coState.isSubmitting = true;
+    coSubmit.disabled = true;
+    const gw = coState.selectedGateway || 'stripe';
+    coSubmitText.textContent = gw === 'free' ? 'Activating package...' : (gw === 'paypal' ? 'Redirecting to PayPal...' : 'Redirecting to Stripe...');
+    if (coSubmitIcon) coSubmitIcon.innerHTML = '<span class="sbp-spinner"></span>';
+
+    let redirecting = false;
+    try {
+      const res = await fetch(`${proxyBase}/packages/checkout`, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          packageId: String(coState.pkg.id),
+          startDate,
+          couponCode: coState.appliedCoupon ? coState.appliedCoupon.code : '',
+          paymentProvider: gw,
+          idempotencyKey: coState.idempotencyKey,
+          customer: { name, email, phone }
+        })
+      });
+      const json = await parseJsonSafely(res);
+      if (!json || !res.ok || !json.success) {
+        throw new Error((json && json.error) || 'Unable to start package checkout right now. Please try again.');
+      }
+
+      if (json.provider === 'free' && json.activated) {
+        if (json.redirectUrl) {
+          redirecting = true;
+          window.location.href = json.redirectUrl;
+          return;
+        }
+        const linksHtml = (json.bookingUrls || []).map((u) => `<div style="margin:8px 0;"><a href="${escapeHtml(u.booking_url)}" class="sbp-book-btn" style="display:inline-flex;width:auto;"><span>Book ${escapeHtml(u.service_name)} (${u.remaining_qty} left)</span></a></div>`).join('');
+        coBody.hidden = true;
+        coConfirm.hidden = false;
+        coConfirm.innerHTML = `<h3 style="margin:0 0 8px;color:#20521a;">Package Activated!</h3><p style="color:#423430;">${escapeHtml(json.packageName)} (${escapeHtml(json.startDate)} – ${escapeHtml(json.expiryDate)})</p>${linksHtml}`;
+        return;
+      }
+
+      if (json.paymentUrl) {
+        redirecting = true;
+        window.location.href = json.paymentUrl;
+        return;
+      }
+      throw new Error('Checkout URL was not returned. Please try again.');
+    } catch (err) {
+      coAlert.textContent = err.message;
+      coAlert.hidden = false;
+    } finally {
+      if (!redirecting) {
+        coState.isSubmitting = false;
+        coSubmit.disabled = false;
+        if (coSubmitIcon) coSubmitIcon.innerHTML = defaultCoIconHtml;
+        renderCheckoutModal();
+      }
+    }
+  }
+
+  coSubmit.addEventListener('click', async () => {
+    if (coState.isSubmitting || !coState.pkg) return;
+    coAlert.hidden = true;
+    const name = coName.value.trim();
+    const email = coEmail.value.trim();
+    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      coAlert.textContent = 'Please enter your full name and a valid email address.';
+      coAlert.hidden = false;
+      return;
+    }
+    if (!pkgAuth.checked || !pkgAuth.authenticated) {
+      await refreshPkgClientSession();
+    }
+    if (!pkgAuth.authenticated) {
+      openPkgAuthModal();
+      return;
+    }
+    await executePackageCheckout();
+  });
+
+  function openPopup(pkg, selectedDate) {
+    popupTitleEl.textContent = pkg.name || 'Package Details';
+    const metaParts = [];
+    if (pkg._validity) metaParts.push(`<span>Validity: <strong>${escapeHtml(pkg._validity)}</strong></span>`);
+    metaParts.push(`<strong>${escapeHtml(formatPrice(pkg._price, pkg._currency, pkg._hasValidPrice))}</strong>`);
+    if (Array.isArray(pkg._includedServices) && pkg._includedServices.length) {
+      const svcText = pkg._includedServices.map((s) => `${s.name} × ${s.qty}`).join(', ');
+      metaParts.push(`<span>Includes: ${escapeHtml(svcText)}</span>`);
+    }
+    popupMetaEl.innerHTML = metaParts.join(' &bull; ');
+
+    const html = sanitizeHtml(pkg.description || '');
+    popupBodyEl.innerHTML = html || '<p>Full program details are provided during checkout.</p>';
+
+    popupFooterEl.innerHTML = pkg._bookable !== false
+      ? `<button type="button" class="sbp-book-btn" style="flex:0 0 auto;min-width:210px;" data-sbp-popup-buy>
+          <span>${escapeHtml(labels.book)}</span>
+          <span class="sbp-book-btn-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+          </span>
+        </button>`
+      : '';
+    const popBuy = popupFooterEl.querySelector('[data-sbp-popup-buy]');
+    if (popBuy) popBuy.addEventListener('click', () => openCheckoutModal(pkg, selectedDate));
+
+    popupEl.classList.add('active');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closePopup() {
+    popupEl.classList.remove('active');
+    document.body.style.overflow = '';
+  }
+
+  root.querySelector('[data-sbp-popup-close]').addEventListener('click', closePopup);
+  popupEl.addEventListener('click', (e) => { if (e.target === popupEl) closePopup(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (popupEl.classList.contains('active')) closePopup();
+      if (coOverlay.classList.contains('active')) closeCheckoutModal();
+    }
+  });
+
+  function updateSliderButtons() {
+    const maxScroll = trackEl.scrollWidth - trackEl.clientWidth;
+    if (maxScroll <= 6) {
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      prevBtn.style.display = 'none';
+      nextBtn.style.display = 'none';
+      trackEl.classList.add('is-centered');
+      return;
+    }
+    trackEl.classList.remove('is-centered');
+    prevBtn.style.display = 'flex';
+    nextBtn.style.display = 'flex';
+    prevBtn.disabled = trackEl.scrollLeft <= 5;
+    nextBtn.disabled = trackEl.scrollLeft >= maxScroll - 5;
+  }
+
+  prevBtn.addEventListener('click', () => {
+    const card = trackEl.querySelector('.sbp-card');
+    trackEl.scrollBy({ left: -(card ? card.offsetWidth + 22 : 340), behavior: 'smooth' });
+  });
+  nextBtn.addEventListener('click', () => {
+    const card = trackEl.querySelector('.sbp-card');
+    trackEl.scrollBy({ left: card ? card.offsetWidth + 22 : 340, behavior: 'smooth' });
+  });
+  trackEl.addEventListener('scroll', updateSliderButtons, { passive: true });
+  window.addEventListener('resize', updateSliderButtons);
+
+  function renderPackages() {
+    if (!packagesList.length) {
+      trackEl.innerHTML = '';
+      stateEl.hidden = false;
+      stateEl.textContent = labels.empty;
+      updateSliderButtons();
+      return;
+    }
+
+    stateEl.hidden = true;
+    const targetHtml = openNewTab ? ' target="_blank" rel="noopener noreferrer"' : '';
+
+    trackEl.innerHTML = packagesList.map((pkg, idx) => {
+      const imgUrl = pkg._resolvedImage;
+      const badgeText = pkg._validity || labels.badge;
+      const priceText = formatPrice(pkg._price, pkg._currency, pkg._hasValidPrice);
+      const href = buildPurchaseHref(pkg, defaultStartDate);
+      const included = Array.isArray(pkg._includedServices) ? pkg._includedServices : [];
+      const plainDesc = stripPlainText(pkg.description);
+
+      const mediaHtml = imgUrl
+        ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pkg.name)}" class="sbp-card-img" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+           <div class="sbp-card-placeholder" style="display:none;" aria-hidden="true">
+             <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
+           </div>`
+        : `<div class="sbp-card-placeholder" aria-hidden="true">
+             <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
+           </div>`;
+
+      const includedHtml = showIncluded && included.length
+        ? `<div class="sbp-included-wrap">
+             <div class="sbp-included-title">${escapeHtml(labels.included)}</div>
+             <ul class="sbp-included-list">
+               ${included.map((s) => `<li class="sbp-included-item"><span>${escapeHtml(s.name)}</span><span class="sbp-included-qty">&times; ${escapeHtml(s.qty)}</span></li>`).join('')}
+             </ul>
+           </div>`
+        : (plainDesc ? `<p class="sbp-snippet">${escapeHtml(plainDesc)}</p>` : '');
+
+      const startPickerHtml = showStartDate && pkg._itemType !== 'service'
+        ? `<div class="sbp-start-row">
+             <label for="sbp-date-{{ sid }}-${idx}">${escapeHtml(labels.startsFrom)}</label>
+             <input id="sbp-date-{{ sid }}-${idx}" type="date" class="sbp-start-input" value="${escapeHtml(defaultStartDate)}" min="${escapeHtml(defaultStartDate)}" data-sbp-start-idx="${idx}" />
+           </div>`
+        : '';
+
+      return `
+        <article class="sbp-card" data-sbp-card-idx="${idx}">
+          <div class="sbp-card-img-wrap">
+            ${mediaHtml}
+            <span class="sbp-badge">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="sbp-card-content">
+            <h3 class="sbp-card-title">${escapeHtml(pkg.name)}</h3>
+            <div class="sbp-meta-row">
+              <div class="sbp-validity">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                <span>${escapeHtml(pkg._validity || labels.badge)}</span>
+              </div>
+              ${pkg.description ? `
+                <button type="button" class="sbp-info-btn" aria-label="View details for ${escapeHtml(pkg.name)}" data-sbp-info="${idx}">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                </button>
+              ` : ''}
+            </div>
+            ${includedHtml}
+            ${startPickerHtml}
+            <div class="sbp-card-footer">
+              <div class="sbp-card-price">${escapeHtml(priceText)}</div>
+              ${pkg._bookable !== false
+                ? `<button type="button" class="sbp-book-btn" data-sbp-cta="${idx}">
+                    <span>${escapeHtml(labels.book)}</span>
+                    <span class="sbp-book-btn-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                    </span>
+                  </button>`
+                : `<span class="sbp-book-btn is-disabled" aria-disabled="true">
+                    <span>${escapeHtml(labels.book)}</span>
+                    <span class="sbp-book-btn-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                    </span>
+                  </span>`
+              }
+            </div>
+          </div>
+        </article>`;
+    }).join('');
+
+    trackEl.querySelectorAll('[data-sbp-cta]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-sbp-cta'));
+        const dateInp = trackEl.querySelector(`[data-sbp-start-idx="${idx}"]`);
+        if (packagesList[idx]) openCheckoutModal(packagesList[idx], dateInp ? dateInp.value : defaultStartDate);
+      });
+    });
+
+    trackEl.querySelectorAll('[data-sbp-info]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-sbp-info'));
+        const dateInp = trackEl.querySelector(`[data-sbp-start-idx="${idx}"]`);
+        if (packagesList[idx]) openPopup(packagesList[idx], dateInp ? dateInp.value : defaultStartDate);
+      });
+    });
+
+    setTimeout(updateSliderButtons, 60);
+  }
+
+  async function loadPackages() {
+    stateEl.hidden = true;
+    try {
+      const res = await fetch(`${proxyBase}/packages`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' }
+      });
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        const preview = (await res.text()).slice(0, 160);
+        throw new Error(`Expected JSON from ${proxyBase}/packages (HTTP ${res.status}, content-type: ${contentType || 'none'}): ${preview}`);
+      }
+
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json || json.success !== true) {
+        throw new Error((json && json.error) || `Packages API returned HTTP ${res.status}`);
+      }
+
+      if (json.paymentProviders) {
+        paymentProviders = json.paymentProviders;
+      }
+
+      const now = new Date();
+      const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      defaultStartDate = (json.currentDate && /^\d{4}-\d{2}-\d{2}$/.test(json.currentDate)) ? json.currentDate : localToday;
+
+      const raw = Array.isArray(json.data) ? json.data : [];
+      packagesList = raw.map((pkg) => ({
+        ...pkg,
+        _resolvedImage: resolveImageUrl(pkg)
+      }));
+
+      renderPackages();
+      await refreshPkgClientSession();
+
+      // Resume preserved package checkout automatically after Shopify Plus Multipass redirect
+      try {
+        const rawDraft = window.sessionStorage.getItem(PKG_DRAFT_KEY);
+        if (rawDraft) {
+          const draft = JSON.parse(rawDraft);
+          window.sessionStorage.removeItem(PKG_DRAFT_KEY);
+          if (draft && draft.autoResume && (Date.now() - (draft.ts || 0)) < 15 * 60 * 1000) {
+            const matchedPkg = packagesList.find((p) => String(p.id) === String(draft.packageId));
+            if (matchedPkg) {
+              openCheckoutModal(matchedPkg, draft.startDate || defaultStartDate);
+              if (draft.name) coName.value = draft.name;
+              if (draft.email) coEmail.value = draft.email;
+              if (draft.phone) coPhone.value = draft.phone;
+              if (draft.appliedCoupon) {
+                coState.appliedCoupon = draft.appliedCoupon;
+                coCoupon.value = draft.appliedCoupon.code || '';
+              }
+              if (draft.selectedGateway) coState.selectedGateway = draft.selectedGateway;
+              if (draft.idempotencyKey) coState.idempotencyKey = draft.idempotencyKey;
+              renderCheckoutModal();
+              if (pkgAuth.authenticated) await executePackageCheckout();
+            }
+          }
+        }
+      } catch {}
+    } catch (err) {
+      // Log technical diagnostics for developers only — never display raw errors to customers
+      console.error('[SimplyBook Packages] Failed to load packages:', err);
+      trackEl.innerHTML = '';
+      stateEl.hidden = false;
+      stateEl.innerHTML = `<div>${escapeHtml(labels.error)}</div><button type="button" class="sbp-retry-btn" data-sbp-retry>Try Again</button>`;
+      const retry = stateEl.querySelector('[data-sbp-retry]');
+      if (retry) retry.addEventListener('click', loadPackages);
+      updateSliderButtons();
+    }
+  }
+
+  loadPackages();
+})();
+</script>
+
+{% schema %}
+{
+  "name": "SimplyBook Packages",
+  "tag": "section",
+  "class": "simplybook-packages-section",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Section Headings"
+    },
+    {
+      "type": "richtext",
+      "id": "heading",
+      "label": "Main Heading",
+      "default": "<p>Ayurvedic <strong>Wellness Programs</strong></p>"
+    },
+    {
+      "type": "richtext",
+      "id": "subtitle",
+      "label": "Subtitle",
+      "default": "<p>Choose a guided multi-month Ayurvedic wellness program tailored to restore balance and long-term vitality.</p>"
+    },
+    {
+      "type": "header",
+      "content": "App Proxy & Links"
+    },
+    {
+      "type": "text",
+      "id": "proxy_base_path",
+      "label": "App Proxy Base Path",
+      "default": "/apps/booking"
+    },
+    {
+      "type": "url",
+      "id": "booking_page_url",
+      "label": "Booking Page URL",
+      "info": "Used only if a package is configured as a standard SimplyBook service."
+    },
+    {
+      "type": "checkbox",
+      "id": "open_in_new_tab",
+      "label": "Open package checkout in new tab",
+      "default": true
+    },
+    {
+      "type": "header",
+      "content": "Card Display & Labels"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_included_services",
+      "label": "Show included services on card",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_start_date",
+      "label": "Show start date picker on card",
+      "default": false
+    },
+    {
+      "type": "image_picker",
+      "id": "fallback_image",
+      "label": "Fallback Package Image"
+    },
+    {
+      "type": "text",
+      "id": "book_button_label",
+      "label": "Book Button Label",
+      "default": "Book Now"
+    },
+    {
+      "type": "text",
+      "id": "package_badge_label",
+      "label": "Fallback Badge Label",
+      "default": "Package"
+    },
+    {
+      "type": "text",
+      "id": "included_services_label",
+      "label": "Included Services Heading",
+      "default": "What's Included"
+    },
+    {
+      "type": "text",
+      "id": "starts_from_label",
+      "label": "Start Date Label",
+      "default": "Starts from"
+    },
+    {
+      "type": "text",
+      "id": "free_label",
+      "label": "Free Label",
+      "default": "Free"
+    },
+    {
+      "type": "text",
+      "id": "empty_state_text",
+      "label": "Empty State Text",
+      "default": "No packages are currently available."
+    },
+    {
+      "type": "text",
+      "id": "error_state_text",
+      "label": "Error State Text",
+      "default": "We are unable to load packages right now. Please try again shortly."
+    },
+    {
+      "type": "header",
+      "content": "Appearance & Colors"
+    },
+    {
+      "type": "image_picker",
+      "id": "bg_image",
+      "label": "Banner Background Image"
+    },
+    {
+      "type": "color",
+      "id": "bg_color_1",
+      "label": "Banner Color 1",
+      "default": "#9b7653"
+    },
+    {
+      "type": "color",
+      "id": "bg_color_2",
+      "label": "Banner Color 2",
+      "default": "#b8956f"
+    },
+    {
+      "type": "color",
+      "id": "banner_text_color",
+      "label": "Banner Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "section_bg_color",
+      "label": "Lower Section Background",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "card_bg_color",
+      "label": "Card Background Color",
+      "default": "#f7f6f5"
+    },
+    {
+      "type": "color",
+      "id": "text_primary_color",
+      "label": "Primary Text Color",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "cta_bg_color",
+      "label": "Book Button Background",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "cta_text_color",
+      "label": "Book Button Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "badge_bg_color",
+      "label": "Validity Badge Color",
+      "default": "#8b5e34"
+    },
+    {
+      "type": "range",
+      "id": "padding_top",
+      "label": "Top Padding",
+      "min": 24,
+      "max": 120,
+      "step": 4,
+      "unit": "px",
+      "default": 64
+    },
+    {
+      "type": "range",
+      "id": "padding_bottom",
+      "label": "Bottom Padding",
+      "min": 24,
+      "max": 120,
+      "step": 4,
+      "unit": "px",
+      "default": 64
+    }
+  ],
+  "presets": [
+    {
+      "name": "SimplyBook Packages"
+    }
+  ]
+}
+{% endschema %}

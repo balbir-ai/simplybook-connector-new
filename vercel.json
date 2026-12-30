@@ -5,5 +5,11 @@
   ],
   "routes": [
     { "src": "/(.*)", "dest": "api/index.js" }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/process-scheduled-events",
+      "schedule": "0 * * * *"
+    }
   ]
 }

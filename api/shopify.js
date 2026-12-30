@@ -31,7 +31,7 @@ const shopify = shopifyApp({
     api: {
         apiKey: process.env.SHOPIFY_API_KEY || 'unconfigured_api_key',
         apiSecretKey: process.env.SHOPIFY_API_SECRET || 'unconfigured_api_secret',
-        scopes: (process.env.SHOPIFY_APP_SCOPES || 'write_app_proxy')
+        scopes: (process.env.SHOPIFY_APP_SCOPES || 'write_app_proxy,read_customers,write_customers')
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean),

@@ -37,7 +37,17 @@ async function getPayPalAccessToken(storeConfig) {
     return response.data.access_token;
 }
 
-function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail }) {
+function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId }) {
+    if (flow === 'package' && purchaseId) {
+        const pkgMeta = JSON.stringify({
+            flow: 'package',
+            purchase_id: String(purchaseId),
+            shop: shop || ''
+        });
+        if (pkgMeta.length <= 127) return pkgMeta;
+        return JSON.stringify({ flow: 'package', purchase_id: String(purchaseId) }).slice(0, 127);
+    }
+
     const full = JSON.stringify({
         booking_id: bookingId,
         booking_hash: bookingHash,
@@ -85,6 +95,8 @@ async function createStripeCheckoutSession(storeConfig, {
     clientEmail,
     bookingId,
     bookingHash,
+    flow,
+    purchaseId,
     attemptKey,
     shop,
     successUrl,
@@ -99,6 +111,8 @@ async function createStripeCheckoutSession(storeConfig, {
         booking_hash: String(bookingHash),
         booking_code: String(bookingRef || ''),
         client_email: String(clientEmail || ''),
+        ...(flow ? { flow: String(flow) } : {}),
+        ...(purchaseId ? { purchase_id: String(purchaseId) } : {}),
         ...(attemptKey ? { attempt_key: String(attemptKey).slice(0, 500) } : {})
     };
 
@@ -158,6 +172,8 @@ async function createPayPalOrder(storeConfig, {
     clientEmail,
     bookingId,
     bookingHash,
+    flow,
+    purchaseId,
     shop,
     returnUrl,
     cancelUrl
@@ -167,7 +183,7 @@ async function createPayPalOrder(storeConfig, {
     const formattedAmount = ZERO_DECIMAL_CURRENCIES.has(currencyCode.toLowerCase())
         ? String(Math.round(parseFloat(amountValue)))
         : parseFloat(amountValue).toFixed(2);
-    const customId = buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail });
+    const customId = buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId });
 
     const response = await axios.post(
         `${getPayPalBaseUrl(storeConfig)}/v2/checkout/orders`,

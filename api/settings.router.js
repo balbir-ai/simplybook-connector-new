@@ -116,6 +116,10 @@ function renderSettingsPage(shop) {
     <div class="header">
       <div>
         <h1>SimplyBook Connector — App Settings</h1>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+          <a href="/app/settings" style="text-decoration:none;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;background:#008060;color:#fff;">Store &amp; Payment Settings</a>
+          <a href="/app/automation" style="text-decoration:none;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;background:#e9ebed;color:#202223;">DataCX &amp; Package Automation</a>
+        </div>
       </div>
       <div class="shop-pill">${safeShop}</div>
     </div>
@@ -150,6 +154,14 @@ function renderSettingsPage(shop) {
           <div class="field">
             <label for="simplybookCountryFieldHash">SimplyBook Country Field Hash (Optional — auto-detected if blank)</label>
             <input id="simplybookCountryFieldHash" name="simplybookCountryFieldHash" type="text" placeholder="Leave blank for automatic intake field detection" />
+          </div>
+        </div>
+        <div class="field" style="margin-top:14px;">
+          <label for="shopifyMultipassSecret">Shopify Multipass Secret (Optional — Shopify Plus SSO only, encrypted at rest)</label>
+          <input id="shopifyMultipassSecret" name="shopifyMultipassSecret" type="password" placeholder="Leave blank unless store is on Shopify Plus with Multipass enabled" autocomplete="new-password" />
+          <div class="meta">
+            <span id="shopifyMultipassSecretStatus">Not saved</span>
+            <label class="clear-opt hidden" id="clearShopifyMultipassSecretWrap"><input type="checkbox" id="clearShopifyMultipassSecret" /> Clear</label>
           </div>
         </div>
       </div>
@@ -309,6 +321,7 @@ function renderSettingsPage(shop) {
 
       setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
       setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
+      setSecretUI('shopifyMultipassSecret', s.hasShopifyMultipassSecret, s.shopifyMultipassSecretMasked);
       setSecretUI('stripeSecretKey', s.hasStripeSecretKey, s.stripeSecretKeyMasked);
       setSecretUI('stripeWebhookSecret', s.hasStripeWebhookSecret, s.stripeWebhookSecretMasked);
       setSecretUI('paypalClientSecret', s.hasPaypalClientSecret, s.paypalClientSecretMasked);
@@ -357,6 +370,8 @@ function renderSettingsPage(shop) {
         currency: document.getElementById('currency').value.trim().toUpperCase(),
         simplybookCompanyLogin: document.getElementById('simplybookCompanyLogin').value.trim(),
         simplybookCountryFieldHash: document.getElementById('simplybookCountryFieldHash').value.trim(),
+        shopifyMultipassSecret: document.getElementById('shopifyMultipassSecret').value.trim(),
+        clearShopifyMultipassSecret: document.getElementById('clearShopifyMultipassSecret').checked,
         simplybookApiKey: document.getElementById('simplybookApiKey').value.trim(),
         simplybookApiSecret: document.getElementById('simplybookApiSecret').value.trim(),
         clearSimplybookApiKey: document.getElementById('clearSimplybookApiKey').checked,

@@ -1,0 +1,374 @@
+const crypto = require('crypto');
+const { signToken, verifyToken } = require('./crypto');
+
+const CLIENT_COOKIE_NAME = 'sb_client_session';
+const SHORT_SESSION_TTL = 8 * 60 * 60;       // 8 hours
+const REMEMBER_SESSION_TTL = 30 * 24 * 60 * 60; // 30 days
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function parseCookies(req) {
+    const header = req?.headers?.cookie;
+    if (!header) return {};
+    const out = {};
+    for (const part of header.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq === -1) continue;
+        const k = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (k) {
+            try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+        }
+    }
+    return out;
+}
+
+/**
+ * Computes SimplyBook's official client request signature:
+ *   client_sign = md5(clientId + clientHash + simplybookApiSecret)
+ */
+function computeSimplyBookClientSign(clientId, clientHash, apiSecret) {
+    if (!clientId || !clientHash || !apiSecret) return '';
+    return crypto
+        .createHash('md5')
+        .update(String(clientId) + String(clientHash) + String(apiSecret))
+        .digest('hex');
+}
+
+function normalizeSimplyBookClient(raw, fallback = {}) {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = raw.id ?? raw.client_id ?? null;
+    const hash = raw.client_hash ?? raw.hash ?? '';
+    if (id === null || id === undefined || String(id).trim() === '') return null;
+    return {
+        clientId: String(id).trim(),
+        clientHash: String(hash || '').trim(),
+        name: String(raw.name || fallback.name || '').trim(),
+        email: String(raw.email || fallback.email || '').trim().toLowerCase(),
+        phone: String(raw.phone || fallback.phone || '').trim()
+    };
+}
+
+async function isClientLoginRequired(storeConfig, callSimplyBook) {
+    try {
+        const active = await callSimplyBook(storeConfig, 'isPluginActivated', ['client_login'], true);
+        return active === true || active === 1 || active === '1' || active === 'true';
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Authenticates an existing client directly against SimplyBook Public JSON-RPC
+ * (`getClientInfoByLoginPassword`). Uses ONLY Company Login + API Key.
+ * Never persists the customer's plaintext password.
+ */
+async function loginSimplyBookClient(storeConfig, callSimplyBook, { email, password }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const rawPassword = String(password || '');
+    if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
+        const err = new Error('Please enter a valid email address.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!rawPassword) {
+        const err = new Error('Please enter your password.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    let raw;
+    try {
+        raw = await callSimplyBook(storeConfig, 'getClientInfoByLoginPassword', [cleanEmail, rawPassword], true);
+    } catch (rpcErr) {
+        const msg = String(rpcErr.message || '').replace(/^API Error \[getClientInfoByLoginPassword\]:\s*/i, '');
+        const err = new Error(
+            /invalid|incorrect|not found|wrong|password|login/i.test(msg)
+                ? 'Invalid email or password. Please try again or use "Remind password".'
+                : (msg || 'Unable to sign in right now. Please try again.')
+        );
+        err.statusCode = 401;
+        throw err;
+    }
+
+    const client = normalizeSimplyBookClient(raw, { email: cleanEmail });
+    if (!client || !client.clientId) {
+        const err = new Error('Invalid email or password. Please try again or use "Remind password".');
+        err.statusCode = 401;
+        throw err;
+    }
+
+    return client;
+}
+
+/**
+ * Registers a new client directly in SimplyBook Public JSON-RPC (`signUpClient`).
+ * Uses ONLY Company Login + API Key (no Admin Login/Password).
+ * Never stores the customer's password in the connector database.
+ */
+async function registerSimplyBookClient(storeConfig, callSimplyBook, {
+    name,
+    email,
+    phone,
+    password,
+    acceptTerms,
+    acceptCancellation,
+    subscribeMarketing = false
+}) {
+    const cleanName = String(name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPhone = String(phone || '').trim();
+    const rawPassword = String(password || '');
+
+    if (!cleanName) {
+        const err = new Error('Full name is required.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
+        const err = new Error('A valid email address is required.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 7) {
+        const err = new Error('A valid phone number is required.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!rawPassword || rawPassword.length < 6) {
+        const err = new Error('Password must be at least 6 characters.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!acceptTerms) {
+        const err = new Error('Please agree to the Terms & Conditions to register.');
+        err.statusCode = 400;
+        throw err;
+    }
+    if (!acceptCancellation) {
+        const err = new Error('Please agree to the Cancellation Policy to register.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const payload = {
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        password: rawPassword,
+        is_email_unsubscribed: subscribeMarketing ? '0' : '1',
+        terms_and_conditions: '1',
+        cancellation_policy: '1'
+    };
+
+    let raw;
+    try {
+        raw = await callSimplyBook(storeConfig, 'signUpClient', [payload], true);
+    } catch (rpcErr) {
+        const msg = String(rpcErr.message || '').replace(/^API Error \[signUpClient\]:\s*/i, '');
+        if (/exist|already|duplicate|registered/i.test(msg)) {
+            const err = new Error('An account with this email already exists. Please sign in on the left or click "Remind password".');
+            err.statusCode = 409;
+            err.code = 'CLIENT_ALREADY_EXISTS';
+            throw err;
+        }
+        const err = new Error(msg || 'Could not complete registration. Please check your details and try again.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    let client = normalizeSimplyBookClient(raw, { name: cleanName, email: cleanEmail, phone: cleanPhone });
+
+    // If signUpClient succeeded without returning client_hash, immediately sign in to retrieve the authoritative client_hash
+    if (!client || !client.clientHash) {
+        try {
+            const signedIn = await loginSimplyBookClient(storeConfig, callSimplyBook, {
+                email: cleanEmail,
+                password: rawPassword
+            });
+            client = signedIn;
+        } catch {
+            // Keep what signUpClient returned if available
+        }
+    }
+
+    if (!client || !client.clientId) {
+        const err = new Error('Account registration succeeded, please sign in with your email and password.');
+        err.statusCode = 200;
+        err.code = 'REGISTRATION_SIGNIN_REQUIRED';
+        throw err;
+    }
+
+    return client;
+}
+
+/**
+ * Triggers SimplyBook's native password reminder/recovery email (`remindClientPassword`).
+ */
+async function remindSimplyBookClientPassword(storeConfig, callSimplyBook, { email }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
+        const err = new Error('Please enter a valid email address.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    try {
+        const res = await callSimplyBook(storeConfig, 'remindClientPassword', [cleanEmail], true);
+        if (res === false) {
+            const err = new Error('We could not find an account with that email address.');
+            err.statusCode = 404;
+            throw err;
+        }
+        return { sent: true, email: cleanEmail };
+    } catch (rpcErr) {
+        if (rpcErr.statusCode) throw rpcErr;
+        const msg = String(rpcErr.message || '').replace(/^API Error \[remindClientPassword\]:\s*/i, '');
+        const err = new Error(msg || 'Unable to send password reminder right now. Please try again.');
+        err.statusCode = 400;
+        throw err;
+    }
+}
+
+/**
+ * Issues a signed HMAC-SHA256 client session token (ZERO passwords stored!)
+ * and sets an HttpOnly cookie + returns the opaque signed token for Shopify App Proxy resilience.
+ */
+function issueClientSession(res, {
+    shop,
+    clientId,
+    clientHash,
+    name,
+    email,
+    phone,
+    shopifyCustomerId = null,
+    rememberMe = false
+}) {
+    const ttl = rememberMe ? REMEMBER_SESSION_TTL : SHORT_SESSION_TTL;
+    const token = signToken(
+        {
+            kind: 'sb_client',
+            shop: String(shop || ''),
+            cid: String(clientId),
+            ch: String(clientHash || ''),
+            nm: String(name || ''),
+            em: String(email || '').trim().toLowerCase(),
+            ph: String(phone || ''),
+            scid: shopifyCustomerId ? String(shopifyCustomerId) : ''
+        },
+        ttl
+    );
+
+    const cookieParts = [
+        `${CLIENT_COOKIE_NAME}=${encodeURIComponent(token)}`,
+        'Path=/',
+        'HttpOnly',
+        'SameSite=Lax',
+        'Secure'
+    ];
+    if (rememberMe) {
+        cookieParts.push(`Max-Age=${ttl}`);
+    }
+    if (res && typeof res.append === 'function') {
+        res.append('Set-Cookie', cookieParts.join('; '));
+    }
+
+    return {
+        token,
+        expiresIn: ttl,
+        rememberMe: Boolean(rememberMe),
+        client: {
+            clientId: String(clientId),
+            name: String(name || ''),
+            email: String(email || '').trim().toLowerCase(),
+            phone: String(phone || ''),
+            shopifyCustomerId: shopifyCustomerId ? String(shopifyCustomerId) : null
+        }
+    };
+}
+
+function readClientSession(req, expectedShop = null) {
+    const headerToken = typeof req?.headers?.['x-client-session'] === 'string'
+        ? req.headers['x-client-session'].trim()
+        : '';
+    const bodyToken = typeof req?.body?.clientSessionToken === 'string'
+        ? req.body.clientSessionToken.trim()
+        : '';
+    const queryToken = typeof req?.query?.clientSessionToken === 'string'
+        ? req.query.clientSessionToken.trim()
+        : '';
+    const cookieToken = parseCookies(req)[CLIENT_COOKIE_NAME] || '';
+
+    const rawToken = headerToken || bodyToken || queryToken || cookieToken;
+    if (!rawToken) return null;
+
+    const payload = verifyToken(rawToken);
+    if (!payload || payload.kind !== 'sb_client' || !payload.cid) {
+        return null;
+    }
+    if (expectedShop && payload.shop && payload.shop !== expectedShop) {
+        return null;
+    }
+    return {
+        shop: payload.shop || '',
+        clientId: String(payload.cid),
+        clientHash: String(payload.ch || ''),
+        name: String(payload.nm || ''),
+        email: String(payload.em || '').trim().toLowerCase(),
+        phone: String(payload.ph || ''),
+        shopifyCustomerId: payload.scid ? String(payload.scid) : null
+    };
+}
+
+function clearClientSessionCookie(res) {
+    if (res && typeof res.append === 'function') {
+        res.append('Set-Cookie', `${CLIENT_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`);
+    }
+}
+
+/**
+ * Builds the SimplyBook `$clientData` argument for `book()`.
+ * When a verified SimplyBook client session exists, attaches `client_id` + `client_sign`
+ * so SimplyBook's `Client Login` custom feature authorizes the booking cleanly.
+ */
+function buildSimplyBookAuthorizedClientData(storeConfig, clientSession, submittedClientData = {}) {
+    const base = {
+        name: String(submittedClientData.name || clientSession?.name || '').trim(),
+        email: String(submittedClientData.email || clientSession?.email || '').trim().toLowerCase(),
+        phone: String(submittedClientData.phone || clientSession?.phone || '').trim()
+    };
+
+    if (clientSession?.clientId && clientSession?.clientHash && storeConfig?.simplybookApiSecret) {
+        const clientSign = computeSimplyBookClientSign(
+            clientSession.clientId,
+            clientSession.clientHash,
+            storeConfig.simplybookApiSecret
+        );
+        return {
+            ...base,
+            client_id: String(clientSession.clientId),
+            client_sign: clientSign
+        };
+    }
+
+    return base;
+}
+
+function isClientAuthRequiredRpcError(err) {
+    if (!err) return false;
+    if (err.rpcCode === -32068) return true;
+    return /client authorization required|client.*auth/i.test(String(err.message || ''));
+}
+
+module.exports = {
+    CLIENT_COOKIE_NAME,
+    computeSimplyBookClientSign,
+    isClientLoginRequired,
+    loginSimplyBookClient,
+    registerSimplyBookClient,
+    remindSimplyBookClientPassword,
+    issueClientSession,
+    readClientSession,
+    clearClientSessionCookie,
+    buildSimplyBookAuthorizedClientData,
+    isClientAuthRequiredRpcError
+};
