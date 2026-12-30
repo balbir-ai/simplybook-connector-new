@@ -913,6 +913,37 @@
     flex-shrink: 0;
   }
 
+  /* Package Credit Banner */
+  #sb-book-{{ sid }} .sbb-pkg-banner {
+    max-width: 960px;
+    margin: 0 70px 18px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    background: #fff7eb;
+    border: 1.5px solid var(--sbb-accent, #b68448);
+    color: var(--sbb-primary, #423430);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  #sb-book-{{ sid }} .sbb-pkg-banner-pill {
+    display: inline-block;
+    background: var(--sbb-primary, #423430);
+    color: #ffffff;
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  @media (max-width: 820px) {
+    #sb-book-{{ sid }} .sbb-pkg-banner { margin-left: 0; margin-right: 0; }
+  }
+
   /* Confirmation Screen */
   #sb-book-{{ sid }} .sbb-confirm-card {
     max-width: 640px;
@@ -1188,6 +1219,7 @@
     </div>
 
     <div class="sbb-alert" data-sbb-alert hidden role="alert"></div>
+    <div class="sbb-pkg-banner" data-sbb-pkg-banner hidden></div>
 
     <div class="sbb-service-bar" data-sbb-service-bar hidden></div>
     <div class="sbb-service-picker" data-sbb-service-picker hidden>
@@ -1306,7 +1338,7 @@
 
           <div class="sbb-pay-right">
             {%- if section.settings.enable_promo_codes -%}
-              <div>
+              <div data-sbb-promo-wrap>
                 <label class="sbb-promo-label" for="sbb-promo-{{ sid }}">{{ section.settings.label_promo }}</label>
                 <div class="sbb-promo-group">
                   <input id="sbb-promo-{{ sid }}" type="text" class="sbb-promo-input" placeholder="{{ section.settings.label_promo_placeholder }}" data-sbb-promo-input />
@@ -1470,6 +1502,8 @@
   const headingEl = root.querySelector('[data-sbb-heading]');
   const subheadingEl = root.querySelector('[data-sbb-subheading]');
   const alertEl = root.querySelector('[data-sbb-alert]');
+  const pkgBannerEl = root.querySelector('[data-sbb-pkg-banner]');
+  const promoWrapEl = root.querySelector('[data-sbb-promo-wrap]');
   const serviceBarEl = root.querySelector('[data-sbb-service-bar]');
   const servicePickerEl = root.querySelector('[data-sbb-service-picker]');
   const serviceSelectEl = root.querySelector('[data-sbb-service-select]');
@@ -1558,6 +1592,7 @@
     appliedPromo: null,
     idempotencyKey: null,
     isSubmitting: false,
+    packageRedemption: null,
     companyTimezone: null,
     tzIntervalId: null,
     clientAuth: {
@@ -1880,6 +1915,9 @@
     const img = svc._resolvedImage;
     const modeText = svc._sessionType === 'online' ? 'Online' : 'In-Person';
     const durText = svc.duration && String(svc.hide_duration) !== '1' ? `${svc.duration} ${copy.minutes}` : '';
+    const priceLabel = state.packageRedemption
+      ? 'Covered by Package'
+      : formatMoney(svc._price, svc._currency, svc._hasValidPrice);
     serviceBarEl.innerHTML = `
       <div class="sbb-service-bar-left">
         ${img ? `<img class="sbb-service-thumb" src="${escapeHtml(img)}" alt="${escapeHtml(svc.name)}" onerror="this.style.display='none';" />` : ''}
@@ -1888,7 +1926,7 @@
           <div class="sbb-service-meta">${escapeHtml([modeText, durText].filter(Boolean).join(' • '))}</div>
         </div>
       </div>
-      <div class="sbb-service-price">${escapeHtml(formatMoney(svc._price, svc._currency, svc._hasValidPrice))}</div>`;
+      <div class="sbb-service-price">${escapeHtml(priceLabel)}</div>`;
     serviceBarEl.hidden = state.step >= 3;
   }
 
@@ -1942,9 +1980,13 @@
     }
 
     const rawCal = json.data || {};
+    const pkgStart = state.packageRedemption?.purchase?.startDate || null;
+    const pkgExpiry = state.packageRedemption?.purchase?.expiryDate || null;
     const workingDays = Object.entries(rawCal)
       .filter(([dateStr, info]) => {
         if (state.minDateStr && dateStr < state.minDateStr) return false;
+        if (pkgStart && dateStr < pkgStart) return false;
+        if (pkgExpiry && dateStr > pkgExpiry) return false;
         return String(info?.is_day_off) === '0' || info?.is_day_off === false || info?.is_day_off === 0;
       })
       .map(([dateStr]) => dateStr);
@@ -2418,6 +2460,7 @@
 
   function renderStep3() {
     const svc = state.selectedService;
+    const pkgRed = state.packageRedemption;
     const totals = computeTotals();
     const urlCategory = new URLSearchParams(window.location.search).get('category') || '';
 
@@ -2427,6 +2470,25 @@
       svc?.category_name ||
       urlCategory ||
       (svc?._sessionType === 'online' ? 'Online' : 'In-Person');
+
+    if (promoWrapEl) promoWrapEl.hidden = Boolean(pkgRed);
+
+    if (pkgRed) {
+      sumLinesEl.innerHTML = `
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Package:</span><span class="sbb-summary-val">${escapeHtml(pkgRed.purchase.packageName)}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryDate)}</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(state.selectedDate))}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryTime)}</span><span class="sbb-summary-val">${escapeHtml(formatTimeAmPm(state.selectedTime))}${state.companyTimezone ? ` (${escapeHtml(state.companyTimezone.replace(/_/g, ' '))})` : ''}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryProvider)}</span><span class="sbb-summary-val">${escapeHtml(state.selectedProvider?.name || '-')}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Credits:</span><span class="sbb-summary-val">${escapeHtml(String(pkgRed.service.remainingCredits))} of ${escapeHtml(String(pkgRed.service.totalCredits))} remaining</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Valid Through:</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(pkgRed.purchase.expiryDate))}</span></div>
+      `;
+      sumTotalEl.textContent = '$0.00';
+      state.selectedGateway = 'package_credit';
+      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;"><strong>Covered by your ${escapeHtml(pkgRed.purchase.packageName)}.</strong> 1 consultation credit will be redeemed—no additional payment is required.</div>`;
+      submitTextEl.textContent = 'Confirm Using Package Credit';
+      submitBtn.disabled = state.isSubmitting;
+      return;
+    }
 
     sumLinesEl.innerHTML = `
       <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryDate)}</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(state.selectedDate))}</span></div>
@@ -2895,6 +2957,67 @@
   async function executeBookingPayment() {
     if (state.isSubmitting) return;
     showAlert(null, '');
+
+    if (state.packageRedemption) {
+      if (!state.idempotencyKey) resetIdempotencyKey();
+      const origText = submitTextEl.textContent;
+      setSubmitLoading(true, 'Confirming with package credit...');
+      try {
+        const res = await fetch(`${proxyBase}/package-booking/redeem`, {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            pkgToken: state.packageRedemption.token,
+            eventId: String(state.selectedService.id),
+            unitId: String(state.selectedProvider.id),
+            date: state.selectedDate,
+            time: state.selectedTime,
+            clientData: state.clientData,
+            additionalFields: state.additionalFields,
+            idempotencyKey: state.idempotencyKey
+          })
+        });
+        const json = await parseJsonSafely(res, 'package-redeem');
+        if (!json) throw new Error('Unable to connect to the booking service right now. Please try again shortly.');
+        if (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth) {
+          saveClientToken('', false);
+          state.clientAuth.authenticated = false;
+          state.clientAuth.client = null;
+          renderAuthBar();
+          setSubmitLoading(false, origText);
+          openAuthModal(true);
+          return;
+        }
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || 'Could not confirm your package consultation.');
+        }
+
+        clearBookingDraft();
+        confirmCardEl.innerHTML = `
+          <div style="font-size:40px;color:#225c1c;margin-bottom:8px;">&#10003;</div>
+          <h2 style="margin:0 0 10px;">Appointment Confirmed!</h2>
+          <p style="color:#7d6b61;margin:0 0 16px;">Your consultation under <strong>${escapeHtml(json.packageName || state.packageRedemption.purchase.packageName)}</strong> has been confirmed using 1 package credit ($0.00 charged).</p>
+          <div style="display:inline-block;background:#FAEAD7;border:1px solid #D3A670;padding:10px 18px;border-radius:10px;font-weight:700;margin-bottom:14px;">
+            Reference: #${escapeHtml(json.bookingCode || json.bookingId)}
+          </div>
+          <div style="font-size:14.5px;color:#423430;margin-bottom:10px;">
+            ${escapeHtml(json.serviceName || state.selectedService.name)} &bull; ${escapeHtml(json.providerName || state.selectedProvider?.name || '')}<br/>
+            ${escapeHtml(formatDateLong(state.selectedDate))} at ${escapeHtml(formatTimeAmPm(state.selectedTime))}
+          </div>
+          <div style="font-size:13.5px;color:#20521a;font-weight:600;">
+            Remaining Credits for ${escapeHtml(json.serviceName || state.selectedService.name)}: ${escapeHtml(String(json.remainingCredits))} of ${escapeHtml(String(json.totalCredits ?? state.packageRedemption.service.totalCredits))}
+          </div>`;
+        goToStep(4);
+      } catch (err) {
+        showAlert('err', err.message);
+      } finally {
+        if (state.step === 3) setSubmitLoading(false, origText);
+      }
+      return;
+    }
+
     const totals = computeTotals();
     const stripeOk = Boolean(state.paymentConfig.providers?.stripe?.configured);
     const paypalOk = Boolean(state.paymentConfig.providers?.paypal?.configured);
@@ -3023,7 +3146,8 @@
     regForm.querySelector('[name="phone"]').value = state.clientData.phone;
 
     const params = new URLSearchParams(window.location.search);
-    const reqServiceId = params.get('service_id') || params.get('serviceId') || '';
+    let reqServiceId = params.get('service_id') || params.get('serviceId') || '';
+    const pkgToken = (params.get('pkg_token') || '').trim();
     if (params.get('cancelled') === '1') {
       showAlert('warn', 'Your previous payment was cancelled and the temporary slot reservation has been released. You can choose a time and try again.');
     } else if (params.get('payment_error')) {
@@ -3031,12 +3155,66 @@
     }
 
     try {
-      const [svcRes, payRes, companyRes] = await Promise.all([
+      const [svcRes, payRes, companyRes, _sessRes, pkgVerifyRes] = await Promise.all([
         fetch(`${proxyBase}/services`, { headers: { Accept: 'application/json' }, cache: 'no-store' }),
         fetch(`${proxyBase}/payment-methods-check`, { headers: { Accept: 'application/json' }, cache: 'no-store' }),
         fetch(`${proxyBase}/company-info`, { headers: { Accept: 'application/json' }, cache: 'no-store' }).catch(() => null),
-        refreshClientSession().catch(() => null)
+        refreshClientSession().catch(() => null),
+        pkgToken
+          ? fetch(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(pkgToken)}`, { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' }).catch(() => null)
+          : Promise.resolve(null)
       ]);
+
+      if (pkgToken) {
+        const pkgJson = pkgVerifyRes ? await parseJsonSafely(pkgVerifyRes, 'package-verify') : null;
+        if (!pkgJson || !pkgJson.success) {
+          const errMsg = (pkgJson && pkgJson.error) || 'This package booking link is invalid, expired, or has no remaining credits.';
+          showAlert('err', errMsg);
+          if (pkgJson && pkgJson.code === 'OWNER_EMAIL_MISMATCH') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Sign out & switch account';
+            btn.style.cssText = 'display:inline-block;margin-left:10px;background:#423430;color:#fff;border:0;border-radius:8px;padding:6px 12px;font-size:12.5px;font-weight:600;cursor:pointer;';
+            btn.addEventListener('click', async () => {
+              saveClientToken('', false);
+              await fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+              window.location.reload();
+            });
+            alertEl.appendChild(btn);
+          }
+          root.querySelectorAll('[data-sbb-step]').forEach((el) => el.classList.remove('active'));
+          return;
+        }
+        state.packageRedemption = {
+          token: pkgToken,
+          purchase: pkgJson.purchase,
+          service: pkgJson.service
+        };
+        reqServiceId = String(pkgJson.service.serviceId);
+        if (pkgBannerEl) {
+          pkgBannerEl.innerHTML = `
+            <div>
+              <strong>${escapeHtml(pkgJson.purchase.packageName)}</strong> &mdash; Booking <strong>${escapeHtml(pkgJson.service.serviceName)}</strong>
+              <div style="font-size:12.5px;color:#7d6b61;margin-top:2px;">
+                Package Owner: ${escapeHtml(pkgJson.purchase.ownerName)} (${escapeHtml(pkgJson.purchase.ownerEmailHint)}) &bull; Valid ${escapeHtml(pkgJson.purchase.startDate)} to ${escapeHtml(pkgJson.purchase.expiryDate)}
+              </div>
+            </div>
+            <span class="sbb-pkg-banner-pill">${escapeHtml(String(pkgJson.service.remainingCredits))} of ${escapeHtml(String(pkgJson.service.totalCredits))} Credits Left</span>`;
+          pkgBannerEl.hidden = false;
+        }
+        if (!regForm.querySelector('[name="fullName"]').value && pkgJson.purchase.ownerName) {
+          regForm.querySelector('[name="fullName"]').value = pkgJson.purchase.ownerName;
+          state.clientData.name = pkgJson.purchase.ownerName;
+        }
+        if (!regForm.querySelector('[name="phone"]').value && pkgJson.purchase.ownerPhone) {
+          regForm.querySelector('[name="phone"]').value = pkgJson.purchase.ownerPhone;
+          state.clientData.phone = pkgJson.purchase.ownerPhone;
+        }
+        if (state.clientAuth.authenticated && state.clientAuth.client?.email && !regForm.querySelector('[name="email"]').value) {
+          regForm.querySelector('[name="email"]').value = state.clientAuth.client.email;
+          state.clientData.email = state.clientAuth.client.email;
+        }
+      }
       const svcJson = await parseJsonSafely(svcRes, 'services');
       if (!svcRes.ok || !svcJson || !svcJson.success) throw new Error((svcJson && svcJson.error) || 'Could not load consultation services.');
 

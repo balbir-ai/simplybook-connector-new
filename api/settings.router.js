@@ -65,6 +65,7 @@ function renderSettingsPage(shop) {
     const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
     const stripeWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/stripe/${shop}`);
     const paypalWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/paypal/${shop}`);
+    const simplybookWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/simplybook/${shop}`);
     const appProxyUrl = escapeHtml(`https://${shop}/apps/booking`);
     const dbReady = isDatabaseConfigured();
 
@@ -139,6 +140,11 @@ function renderSettingsPage(shop) {
         <h2>Store &amp; Redirect Settings</h2>
         <p class="desc">Store-specific booking pages and checkout currency for <strong>${safeShop}</strong>.</p>
         <div class="field">
+          <label for="storefrontDomain">Customer-Facing Storefront Domain (used for dynamic booking links)</label>
+          <input id="storefrontDomain" name="storefrontDomain" type="url" placeholder="https://mapi.com" />
+          <div class="meta"><span>Set your public custom domain so customer booking links never show <code>.myshopify.com</code>.</span></div>
+        </div>
+        <div class="field">
           <label for="bookingSuccessUrl">Booking Success URL</label>
           <input id="bookingSuccessUrl" name="bookingSuccessUrl" type="url" placeholder="https://${safeShop}/pages/booking-success" />
         </div>
@@ -193,6 +199,13 @@ function renderSettingsPage(shop) {
         </div>
         <div style="margin-top: 12px;">
           <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection</button>
+        </div>
+        <div class="field" style="margin-top: 14px;">
+          <label>SimplyBook Booking Lifecycle Webhook URL (create / change / cancel)</label>
+          <div class="copy-box">
+            <code id="simplybookWebhookUrl">${simplybookWebhookUrl}</code>
+            <button type="button" class="btn-secondary" onclick="copyText('simplybookWebhookUrl')">Copy</button>
+          </div>
         </div>
       </div>
 
@@ -310,6 +323,7 @@ function renderSettingsPage(shop) {
     }
 
     function applySettings(s) {
+      document.getElementById('storefrontDomain').value = s.storefrontDomain || '';
       document.getElementById('bookingSuccessUrl').value = s.bookingSuccessUrl || '';
       document.getElementById('bookingCancelUrl').value = s.bookingCancelUrl || '';
       document.getElementById('currency').value = s.currency || 'EUR';
@@ -365,6 +379,7 @@ function renderSettingsPage(shop) {
       btn.textContent = 'Saving...';
 
       const payload = {
+        storefrontDomain: document.getElementById('storefrontDomain').value.trim(),
         bookingSuccessUrl: document.getElementById('bookingSuccessUrl').value.trim(),
         bookingCancelUrl: document.getElementById('bookingCancelUrl').value.trim(),
         currency: document.getElementById('currency').value.trim().toUpperCase(),
@@ -462,7 +477,8 @@ settingsRouter.get('/api/admin/settings', requireAdminApiAuth, async (req, res) 
             endpoints: {
                 appProxy: `https://${req.adminShop}/apps/booking`,
                 stripeWebhook: `${PUBLIC_BASE_URL}/api/webhook/stripe/${req.adminShop}`,
-                paypalWebhook: `${PUBLIC_BASE_URL}/api/webhook/paypal/${req.adminShop}`
+                paypalWebhook: `${PUBLIC_BASE_URL}/api/webhook/paypal/${req.adminShop}`,
+                simplybookWebhook: `${PUBLIC_BASE_URL}/api/webhook/simplybook/${req.adminShop}`
             }
         });
     } catch (error) {

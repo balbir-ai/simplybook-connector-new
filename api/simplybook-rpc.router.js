@@ -16,6 +16,7 @@ const {
 const { PUBLIC_BASE_URL } = require('./shopify');
 const { signToken, verifyToken } = require('./crypto');
 const { activatePaidPackagePurchase, cancelPendingPackagePurchase } = require('./packages.router');
+const { emitConsultationLifecycleEvent } = require('./scheduler.service');
 const { resolveAndValidateCoupon } = require('./coupons.service');
 const {
     isClientLoginRequired,
@@ -600,6 +601,46 @@ async function confirmSimplyBookBooking(storeConfig, metadata, paymentKey, provi
         });
     }
     console.log(`[Payment:${shopLabel}] Booking ${booking_id} confirmed.`);
+
+    // Emit standalone consultation confirmation event to DataCX (non-blocking; package redemptions emit their own events)
+    if (provider !== 'package_credit' && storeConfig?.shop) {
+        (async () => {
+            try {
+                let sbDetails = null;
+                try {
+                    sbDetails = await callSimplyBook(storeConfig, 'getBookingDetails', [booking_id, sign], true);
+                } catch {}
+                const startDt = String(sbDetails?.start_date_time || sbDetails?.start_date || '').trim();
+                const [bDate, bTime] = startDt.includes(' ')
+                    ? [startDt.split(' ')[0], startDt.split(' ')[1]]
+                    : [startDt.slice(0, 10) || null, null];
+                await emitConsultationLifecycleEvent(storeConfig, {
+                    shop: storeConfig.shop,
+                    bookingId: String(booking_id),
+                    bookingCode: sbDetails?.code || metadata?.booking_code || String(booking_id),
+                    serviceId: sbDetails?.event_id ? String(sbDetails.event_id) : '',
+                    serviceName: sbDetails?.event_name || sbDetails?.event || '',
+                    serviceDuration: sbDetails?.duration ? Number(sbDetails.duration) : null,
+                    providerId: sbDetails?.unit_id ? String(sbDetails.unit_id) : '',
+                    providerName: sbDetails?.unit_name || sbDetails?.unit || '',
+                    appointmentDate: bDate,
+                    appointmentTime: bTime,
+                    status: 'confirmed',
+                    customerName: sbDetails?.client_name || sbDetails?.client || '',
+                    customerEmail: sbDetails?.client_email || client_email || '',
+                    customerPhone: sbDetails?.client_phone || '',
+                    clientId: sbDetails?.client_id ? String(sbDetails.client_id) : '',
+                    currency: storeConfig.currency || 'USD',
+                    paymentMethod: provider || '',
+                    paymentStatus: 'paid',
+                    transactionId: paymentKey || ''
+                }, 'booking_confirmed');
+            } catch (e) {
+                console.warn(`[DataCX:${shopLabel}] Consultation confirmation event warning:`, e.message);
+            }
+        })();
+    }
+
     return true;
 }
 

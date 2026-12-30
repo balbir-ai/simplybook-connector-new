@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS store_settings (
     datacx_auth_header_enc TEXT,
     datacx_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     booking_page_path TEXT,
+    storefront_domain TEXT,
     shopify_multipass_secret_enc TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -141,6 +142,7 @@ CREATE TABLE IF NOT EXISTS package_redemptions (
     shop TEXT NOT NULL,
     service_id TEXT NOT NULL,
     service_name TEXT,
+    service_duration INT,
     booking_id TEXT,
     booking_code TEXT,
     booking_hash TEXT,
@@ -164,6 +166,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_package_redemptions_idemp
 CREATE TABLE IF NOT EXISTS automation_rules (
     id TEXT PRIMARY KEY,
     shop TEXT NOT NULL,
+    rule_scope TEXT NOT NULL DEFAULT 'package',
     name TEXT NOT NULL,
     event_name TEXT NOT NULL,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,

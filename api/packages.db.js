@@ -94,6 +94,7 @@ function mapRedemptionRow(r) {
         shop: r.shop,
         serviceId: String(r.service_id),
         serviceName: r.service_name || '',
+        serviceDuration: r.service_duration !== null && r.service_duration !== undefined ? Number(r.service_duration) : null,
         bookingId: r.booking_id ? String(r.booking_id) : null,
         bookingCode: r.booking_code || null,
         bookingHash: r.booking_hash || null,
@@ -113,6 +114,7 @@ function mapRuleRow(r) {
     return {
         id: r.id,
         shop: r.shop,
+        ruleScope: r.rule_scope === 'consultation' ? 'consultation' : 'package',
         name: r.name,
         eventName: r.event_name,
         enabled: Boolean(r.enabled),
@@ -516,6 +518,7 @@ async function createPackageRedemption(data) {
         shop: data.shop,
         service_id: String(data.serviceId),
         service_name: data.serviceName || '',
+        service_duration: data.serviceDuration !== undefined && data.serviceDuration !== null ? Number(data.serviceDuration) : null,
         booking_id: data.bookingId ? String(data.bookingId) : null,
         booking_code: data.bookingCode || null,
         booking_hash: data.bookingHash || null,
@@ -538,13 +541,13 @@ async function createPackageRedemption(data) {
     await ensureSchema();
     const { rows } = await db.query(
         `INSERT INTO package_redemptions (
-            id, purchase_id, shop, service_id, service_name,
+            id, purchase_id, shop, service_id, service_name, service_duration,
             booking_id, booking_code, booking_hash, provider_id, provider_name,
             appointment_date, appointment_time, status, idempotency_key
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
         RETURNING *`,
         [
-            row.id, row.purchase_id, row.shop, row.service_id, row.service_name,
+            row.id, row.purchase_id, row.shop, row.service_id, row.service_name, row.service_duration,
             row.booking_id, row.booking_code, row.booking_hash, row.provider_id, row.provider_name,
             row.appointment_date, row.appointment_time, row.status, row.idempotency_key
         ]
@@ -566,6 +569,93 @@ async function listPackageRedemptions(purchaseId) {
         'SELECT * FROM package_redemptions WHERE purchase_id = $1 ORDER BY created_at DESC',
         [purchaseId]
     );
+    return rows.map(mapRedemptionRow);
+}
+
+async function findRedemptionByBookingId(shop, bookingId) {
+    if (!bookingId) return null;
+    const bid = String(bookingId);
+    const db = getPool();
+    if (!db) {
+        for (const r of mem.redemptions.values()) {
+            if (r.shop === shop && String(r.booking_id) === bid) return mapRedemptionRow(r);
+        }
+        return null;
+    }
+
+    await ensureSchema();
+    const { rows } = await db.query(
+        'SELECT * FROM package_redemptions WHERE shop = $1 AND booking_id = $2 LIMIT 1',
+        [shop, bid]
+    );
+    return mapRedemptionRow(rows[0]);
+}
+
+async function updatePackageRedemption(redemptionId, patch = {}) {
+    const mapField = {
+        status: 'status',
+        providerId: 'provider_id',
+        providerName: 'provider_name',
+        appointmentDate: 'appointment_date',
+        appointmentTime: 'appointment_time',
+        serviceDuration: 'service_duration'
+    };
+    const db = getPool();
+    if (!db) {
+        const cur = mem.redemptions.get(redemptionId);
+        if (!cur) return null;
+        for (const [k, col] of Object.entries(mapField)) {
+            if (patch[k] !== undefined) cur[col] = patch[k];
+        }
+        cur.updated_at = new Date().toISOString();
+        mem.redemptions.set(redemptionId, cur);
+        return mapRedemptionRow(cur);
+    }
+
+    await ensureSchema();
+    const sets = [];
+    const vals = [redemptionId];
+    let idx = 2;
+    for (const [k, col] of Object.entries(mapField)) {
+        if (patch[k] !== undefined) {
+            sets.push(`${col} = $${idx++}`);
+            vals.push(patch[k]);
+        }
+    }
+    if (!sets.length) return null;
+    sets.push('updated_at = NOW()');
+    const { rows } = await db.query(
+        `UPDATE package_redemptions SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
+        vals
+    );
+    return mapRedemptionRow(rows[0]);
+}
+
+async function listActiveExpiredPurchases(todayIso, shop = null) {
+    const db = getPool();
+    if (!db) {
+        return Array.from(mem.purchases.values())
+            .filter((p) => p.status === 'active' && p.expiry_date && String(p.expiry_date) < todayIso && (!shop || p.shop === shop))
+            .map(mapPurchaseRow);
+    }
+    await ensureSchema();
+    const { rows } = shop
+        ? await db.query("SELECT * FROM package_purchases WHERE shop = $1 AND status = 'active' AND expiry_date < $2 LIMIT 100", [shop, todayIso])
+        : await db.query("SELECT * FROM package_purchases WHERE status = 'active' AND expiry_date < $1 LIMIT 100", [todayIso]);
+    return rows.map(mapPurchaseRow);
+}
+
+async function listPastConfirmedRedemptions(todayIso, shop = null) {
+    const db = getPool();
+    if (!db) {
+        return Array.from(mem.redemptions.values())
+            .filter((r) => r.status === 'confirmed' && r.appointment_date && String(r.appointment_date) < todayIso && (!shop || r.shop === shop))
+            .map(mapRedemptionRow);
+    }
+    await ensureSchema();
+    const { rows } = shop
+        ? await db.query("SELECT * FROM package_redemptions WHERE shop = $1 AND status = 'confirmed' AND appointment_date < $2 LIMIT 100", [shop, todayIso])
+        : await db.query("SELECT * FROM package_redemptions WHERE status = 'confirmed' AND appointment_date < $1 LIMIT 100", [todayIso]);
     return rows.map(mapRedemptionRow);
 }
 
@@ -630,12 +720,13 @@ async function saveAutomationRule(shop, input = {}) {
     const row = {
         id,
         shop,
+        rule_scope: input.ruleScope === 'consultation' ? 'consultation' : 'package',
         name: String(input.name || 'Untitled Rule').trim(),
         event_name: String(input.eventName || '').trim(),
         enabled: input.enabled !== false,
-        package_id: input.packageId ? String(input.packageId).trim() : null,
+        package_id: input.ruleScope === 'consultation' ? null : (input.packageId ? String(input.packageId).trim() : null),
         service_id: input.serviceId ? String(input.serviceId).trim() : null,
-        trigger_reference: String(input.triggerReference || 'package_start_date').trim(),
+        trigger_reference: String(input.triggerReference || (input.ruleScope === 'consultation' ? 'booking_confirmed' : 'package_start_date')).trim(),
         day_offsets_json: dayOffsets,
         range_end_day: Number.isInteger(rangeEndDay) ? rangeEndDay : null,
         range_mode: ['start_day', 'end_day', 'each_day', 'window_once'].includes(input.rangeMode) ? input.rangeMode : 'start_day',
@@ -645,10 +736,10 @@ async function saveAutomationRule(shop, input = {}) {
         include_booking_urls: input.includeBookingUrls !== false,
         skip_if_exhausted: Boolean(input.skipIfExhausted),
         skip_if_booked: Boolean(input.skipIfBooked),
-        respect_expiry: input.respectExpiry !== false,
+        respect_expiry: input.respectExpiry === true,
         expiry_behavior: ['clamp_to_expiry', 'skip', 'send_after_expiry'].includes(input.expiryBehavior)
             ? input.expiryBehavior
-            : 'clamp_to_expiry',
+            : 'send_after_expiry',
         property_mappings_json: propertyMappings,
         created_at: now,
         updated_at: now
@@ -670,13 +761,14 @@ async function saveAutomationRule(shop, input = {}) {
     await ensureSchema();
     const { rows } = await db.query(
         `INSERT INTO automation_rules (
-            id, shop, name, event_name, enabled, package_id, service_id,
+            id, shop, rule_scope, name, event_name, enabled, package_id, service_id,
             trigger_reference, day_offsets_json, range_end_day, range_mode,
             send_hour, responsible_team, description, include_booking_urls,
             skip_if_exhausted, skip_if_booked, respect_expiry, expiry_behavior,
             property_mappings_json, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,NOW())
         ON CONFLICT (id) DO UPDATE SET
+            rule_scope = EXCLUDED.rule_scope,
             name = EXCLUDED.name,
             event_name = EXCLUDED.event_name,
             enabled = EXCLUDED.enabled,
@@ -699,7 +791,7 @@ async function saveAutomationRule(shop, input = {}) {
         WHERE automation_rules.shop = $2
         RETURNING *`,
         [
-            row.id, row.shop, row.name, row.event_name, row.enabled, row.package_id, row.service_id,
+            row.id, row.shop, row.rule_scope, row.name, row.event_name, row.enabled, row.package_id, row.service_id,
             row.trigger_reference, JSON.stringify(row.day_offsets_json), row.range_end_day, row.range_mode,
             row.send_hour, row.responsible_team, row.description, row.include_booking_urls,
             row.skip_if_exhausted, row.skip_if_booked, row.respect_expiry, row.expiry_behavior,
@@ -1031,8 +1123,12 @@ module.exports = {
     refundServiceCreditAtomic,
     syncServiceCreditUsage,
     findRedemptionByIdempotencyKey,
+    findRedemptionByBookingId,
     createPackageRedemption,
+    updatePackageRedemption,
     listPackageRedemptions,
+    listActiveExpiredPurchases,
+    listPastConfirmedRedemptions,
     listAutomationRules,
     getAutomationRule,
     saveAutomationRule,

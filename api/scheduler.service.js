@@ -4,6 +4,9 @@ const {
     updatePackagePurchase,
     getServiceCredits,
     listPackageRedemptions,
+    updatePackageRedemption,
+    listActiveExpiredPurchases,
+    listPastConfirmedRedemptions,
     listAutomationRules,
     getAutomationRule,
     saveAutomationRule,
@@ -14,7 +17,11 @@ const {
     getScheduledEvent
 } = require('./packages.db');
 const { addDaysIso, calculateCalendarExpiryDate } = require('./simplybook-packages.service');
-const { buildDatacxTrackPayload, sendDatacxEvent } = require('./datacx.service');
+const {
+    buildDatacxTrackPayload,
+    buildConsultationDatacxPayload,
+    sendDatacxEvent
+} = require('./datacx.service');
 
 const RETRY_BACKOFF_MINUTES = [5, 15, 60, 240, 720];
 
@@ -92,19 +99,39 @@ function expandRuleDayOffsets(rule) {
         }
         return out;
     }
-    // 'start_day' or 'window_once'
     return [{ programDay: startDay, rangeEndDay: endDay }];
 }
 
 function ruleMatchesPackage(rule, packageId) {
     if (!rule || !rule.enabled) return false;
+    if ((rule.ruleScope || 'package') !== 'package') return false;
     if (!rule.packageId) return true;
     return String(rule.packageId) === String(packageId);
 }
 
+function ruleMatchesConsultation(rule, serviceId) {
+    if (!rule || !rule.enabled) return false;
+    if (rule.ruleScope !== 'consultation') return false;
+    if (!rule.serviceId) return true;
+    return String(rule.serviceId) === String(serviceId);
+}
+
+const IMMEDIATE_PACKAGE_TRIGGERS = new Set([
+    'package_activated',
+    'appointment_booked',
+    'booking_rescheduled',
+    'booking_cancelled',
+    'booking_completed',
+    'package_credits_updated',
+    'package_expired',
+    'package_cancelled',
+    'package_refunded'
+]);
+
 /**
  * Computes scheduled occurrences for a single rule against a package purchase (or appointment).
- * Explicitly validates calendar-month expiry dates against day offsets!
+ * Preserves exact configured notification days without silently mutating or clamping them
+ * based on package expiry unless a rule explicitly opts into clamping/skipping.
  */
 function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) {
     const tz = purchase.storeTimezone || 'UTC';
@@ -116,21 +143,23 @@ function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) 
     } else if (ref === 'package_start_date') {
         baseDate = purchase.startDate;
     } else if (ref === 'appointment_date' || ref === 'appointment_booked') {
-        baseDate = redemption?.appointmentDate || null;
+        baseDate = redemption?.appointmentDate || getTodayInTimezone(tz);
+    } else if (IMMEDIATE_PACKAGE_TRIGGERS.has(ref)) {
+        baseDate = getTodayInTimezone(tz);
     } else {
         return [];
     }
 
     if (!baseDate) return [];
 
-    const immediateTriggers = new Set(['package_activated', 'appointment_booked']);
-    if (immediateTriggers.has(ref)) {
+    if (IMMEDIATE_PACKAGE_TRIGGERS.has(ref)) {
         const nowIso = new Date().toISOString();
         return [{
             programDay: 0,
             scheduledDate: baseDate,
             scheduledFor: nowIso,
             clampedToExpiry: false,
+            afterExpiry: Boolean(purchase.expiryDate && baseDate > purchase.expiryDate),
             immediate: true
         }];
     }
@@ -141,19 +170,20 @@ function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) 
     for (const item of expanded) {
         let scheduledDate = addDaysIso(baseDate, item.programDay);
         let clampedToExpiry = false;
+        const afterExpiry = Boolean(purchase.expiryDate && scheduledDate > purchase.expiryDate);
 
-        // Validate scheduled date against actual calendar-month package expiry
-        if (rule.respectExpiry !== false && purchase.expiryDate && scheduledDate > purchase.expiryDate) {
+        // Only alter configured notification days when a rule EXPLICITLY requests expiry clamping/skipping.
+        // By default (respectExpiry = false), send on the exact configured day with accurate package_validity_status.
+        if (rule.respectExpiry === true && afterExpiry) {
             if (rule.expiryBehavior === 'skip') {
                 continue;
             }
-            if (rule.expiryBehavior !== 'send_after_expiry') {
+            if (rule.expiryBehavior === 'clamp_to_expiry') {
                 scheduledDate = purchase.expiryDate;
                 clampedToExpiry = true;
             }
         }
 
-        // Day 0 on purchase_date or when start_date === today fires immediately on activation
         const todayStore = getTodayInTimezone(tz);
         const isImmediateDay0 = item.programDay === 0 && scheduledDate <= todayStore;
         const scheduledFor = isImmediateDay0
@@ -165,6 +195,7 @@ function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) 
             scheduledDate,
             scheduledFor,
             clampedToExpiry,
+            afterExpiry,
             immediate: isImmediateDay0
         });
     }
@@ -178,7 +209,7 @@ function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) 
  */
 async function scheduleEventsForPackagePurchase(storeConfig, purchase, { dispatchImmediate = true } = {}) {
     const shop = storeConfig.shop || purchase.shop;
-    const rules = await listAutomationRules(shop, { enabledOnly: true });
+    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
     const created = [];
 
     for (const rule of rules) {
@@ -209,25 +240,107 @@ async function scheduleEventsForPackagePurchase(storeConfig, purchase, { dispatc
 
     let dispatched = { processed: 0, sent: 0, failed: 0, skipped: 0 };
     if (dispatchImmediate && created.some((e) => new Date(e.scheduledFor).getTime() <= Date.now())) {
-        dispatched = await processDueScheduledEvents({ shop, limit: 50 });
+        dispatched = await processDueScheduledEvents({ shop, limit: 50, checkLifecycleTransitions: false });
     }
 
     return { scheduledCount: created.length, scheduledEvents: created, dispatched };
 }
 
 /**
- * Enqueues & dispatches appointment-triggered automation rules when a customer
- * books an appointment using a package credit.
+ * Dispatches immediate lifecycle events for a package (appointment_booked,
+ * booking_rescheduled, booking_cancelled, booking_completed, package_credits_updated,
+ * package_expired, package_cancelled, package_refunded) using live credits & appointments.
+ */
+async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference, {
+    redemption = null,
+    credits = null,
+    redemptions = null,
+    dedupeSuffix = null
+} = {}) {
+    if (!storeConfig || !purchase) return { dispatched: 0, sent: 0 };
+    const shop = storeConfig.shop || purchase.shop;
+    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
+    const matchingRules = rules.filter((rule) => {
+        if (!ruleMatchesPackage(rule, purchase.packageId)) return false;
+        if (rule.triggerReference !== triggerReference) return false;
+        if (rule.serviceId && redemption?.serviceId && String(rule.serviceId) !== String(redemption.serviceId)) {
+            return false;
+        }
+        return true;
+    });
+
+    if (matchingRules.length === 0) {
+        return { dispatched: 0, sent: 0 };
+    }
+
+    const [liveCredits, liveRedemptions] = await Promise.all([
+        credits ? Promise.resolve(credits) : getServiceCredits(purchase.id),
+        redemptions ? Promise.resolve(redemptions) : listPackageRedemptions(purchase.id)
+    ]);
+
+    const todayStr = getTodayInTimezone(purchase.storeTimezone);
+    let sent = 0;
+
+    for (const rule of matchingRules) {
+        const suffix = dedupeSuffix || `${redemption?.id || 'pkg'}:${triggerReference}:${redemption?.appointmentDate || todayStr}:${redemption?.appointmentTime || ''}`;
+        const dedupeKey = `${shop}:${purchase.id}:${rule.id}:lc:${suffix}`;
+        const { inserted, event } = await enqueueScheduledEvent({
+            shop,
+            purchaseId: purchase.id,
+            ruleId: rule.id,
+            redemptionId: redemption?.id || null,
+            dedupeKey,
+            eventName: rule.eventName,
+            programDay: null,
+            scheduledDate: todayStr,
+            scheduledFor: new Date().toISOString()
+        });
+
+        if (inserted && event) {
+            const payload = buildDatacxTrackPayload({
+                eventName: rule.eventName,
+                storeConfig,
+                purchase,
+                credits: liveCredits,
+                redemption,
+                redemptions: liveRedemptions,
+                rule,
+                programDay: null,
+                scheduledDate: todayStr
+            });
+            const res = await sendDatacxEvent({
+                storeConfig,
+                payload,
+                scheduledEventId: event.id,
+                purchaseId: purchase.id,
+                ruleId: rule.id
+            });
+            await updateScheduledEventStatus(event.id, {
+                status: res.success ? 'sent' : 'failed',
+                attempts: 1,
+                sentAt: res.success ? new Date().toISOString() : null,
+                lastError: res.error || null
+            });
+            if (res.success) sent += 1;
+        }
+    }
+
+    return { dispatched: matchingRules.length, sent };
+}
+
+/**
+ * Enqueues appointment_date rules and dispatches appointment_booked + package_credits_updated
+ * lifecycle events when a customer redeems a package credit.
  */
 async function scheduleEventsForAppointment(storeConfig, purchase, redemption, { dispatchImmediate = true } = {}) {
     const shop = storeConfig.shop || purchase.shop;
-    const rules = await listAutomationRules(shop, { enabledOnly: true });
+    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
     const created = [];
 
     for (const rule of rules) {
         if (!ruleMatchesPackage(rule, purchase.packageId)) continue;
         if (rule.serviceId && String(rule.serviceId) !== String(redemption.serviceId)) continue;
-        if (!['appointment_date', 'appointment_booked'].includes(rule.triggerReference)) continue;
+        if (rule.triggerReference !== 'appointment_date') continue;
 
         const entries = computeRuleScheduleEntries(rule, purchase, { redemption });
         for (const entry of entries) {
@@ -247,12 +360,75 @@ async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
         }
     }
 
+    const [credits, redemptions] = await Promise.all([
+        getServiceCredits(purchase.id),
+        listPackageRedemptions(purchase.id)
+    ]);
+
+    // Immediately emit appointment_booked & package_credits_updated lifecycle events
+    const bookedLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'appointment_booked', {
+        redemption,
+        credits,
+        redemptions,
+        dedupeSuffix: `booked:${redemption.id}`
+    });
+    const creditsLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'package_credits_updated', {
+        redemption,
+        credits,
+        redemptions,
+        dedupeSuffix: `credits:${redemption.id}:booked`
+    });
+
     let dispatched = { processed: 0, sent: 0, failed: 0, skipped: 0 };
-    if (dispatchImmediate && created.length > 0) {
-        dispatched = await processDueScheduledEvents({ shop, limit: 25 });
+    if (dispatchImmediate && created.some((e) => new Date(e.scheduledFor).getTime() <= Date.now())) {
+        dispatched = await processDueScheduledEvents({ shop, limit: 25, checkLifecycleTransitions: false });
     }
 
-    return { scheduledCount: created.length, dispatched };
+    return {
+        scheduledCount: created.length,
+        dispatched,
+        bookedLifecycle,
+        creditsLifecycle
+    };
+}
+
+/**
+ * Emits standalone consultation booking lifecycle events (booking_confirmed,
+ * booking_rescheduled, booking_cancelled, booking_completed) for configured
+ * consultation-scoped rules.
+ */
+async function emitConsultationLifecycleEvent(storeConfig, booking, triggerReference) {
+    if (!storeConfig || !booking) return { matched: 0, sent: 0 };
+    const shop = storeConfig.shop || booking.shop;
+    if (!shop) return { matched: 0, sent: 0 };
+
+    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'consultation' });
+    const matchingRules = rules.filter((rule) =>
+        ruleMatchesConsultation(rule, booking.serviceId) &&
+        rule.triggerReference === triggerReference
+    );
+
+    if (matchingRules.length === 0) {
+        return { matched: 0, sent: 0 };
+    }
+
+    let sent = 0;
+    for (const rule of matchingRules) {
+        const payload = buildConsultationDatacxPayload({
+            eventName: rule.eventName,
+            storeConfig,
+            booking,
+            rule
+        });
+        const res = await sendDatacxEvent({
+            storeConfig,
+            payload,
+            ruleId: rule.id
+        });
+        if (res.success) sent += 1;
+    }
+
+    return { matched: matchingRules.length, sent };
 }
 
 /**
@@ -260,7 +436,6 @@ async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
  * cancelled, refunded, or expired.
  */
 async function handlePackageStatusChange(storeConfig, purchaseId, newStatus, reason = null) {
-    const shop = storeConfig.shop;
     const purchase = await updatePackagePurchase(purchaseId, { status: newStatus });
     if (!purchase) return null;
 
@@ -270,48 +445,9 @@ async function handlePackageStatusChange(storeConfig, purchaseId, newStatus, rea
     }
 
     const triggerName = `package_${newStatus}`;
-    const rules = await listAutomationRules(shop, { enabledOnly: true });
-    const credits = await getServiceCredits(purchaseId);
-
-    for (const rule of rules) {
-        if (!ruleMatchesPackage(rule, purchase.packageId)) continue;
-        if (rule.triggerReference !== triggerName) continue;
-
-        const dedupeKey = `${shop}:${purchaseId}:${rule.id}:status:${newStatus}`;
-        const { inserted, event } = await enqueueScheduledEvent({
-            shop,
-            purchaseId,
-            ruleId: rule.id,
-            dedupeKey,
-            eventName: rule.eventName,
-            programDay: null,
-            scheduledDate: getTodayInTimezone(purchase.storeTimezone),
-            scheduledFor: new Date().toISOString()
-        });
-        if (inserted && event) {
-            const payload = buildDatacxTrackPayload({
-                eventName: rule.eventName,
-                storeConfig,
-                purchase,
-                credits,
-                rule,
-                programDay: null
-            });
-            const res = await sendDatacxEvent({
-                storeConfig,
-                payload,
-                scheduledEventId: event.id,
-                purchaseId,
-                ruleId: rule.id
-            });
-            await updateScheduledEventStatus(event.id, {
-                status: res.success ? 'sent' : 'failed',
-                attempts: 1,
-                sentAt: res.success ? new Date().toISOString() : null,
-                lastError: res.error || null
-            });
-        }
-    }
+    await emitPackageLifecycleEvent(storeConfig, purchase, triggerName, {
+        dedupeSuffix: `status:${newStatus}`
+    });
 
     return { purchase, cancelledCount };
 }
@@ -319,6 +455,7 @@ async function handlePackageStatusChange(storeConfig, purchaseId, newStatus, rea
 /**
  * Evaluates a single claimed scheduled event against live package state, credits,
  * expiry, and appointments, then delivers it to DataCX or marks skipped/failed.
+ * Always re-fetches live credits and appointments so Brevo receives current data.
  */
 async function executeClaimedScheduledEvent(ev) {
     const storeConfig = await getStoreSettings(ev.shop, { allowEnvFallback: false });
@@ -346,17 +483,19 @@ async function executeClaimedScheduledEvent(ev) {
         purchase.status = 'expired';
     }
 
-    if ((purchase.status === 'expired' || isExpiredNow) && rule.respectExpiry !== false) {
+    // Only skip expired packages when a rule explicitly enables respectExpiry
+    if ((purchase.status === 'expired' || isExpiredNow) && rule.respectExpiry === true) {
         await updateScheduledEventStatus(ev.id, { status: 'skipped', skipReason: 'package_expired' });
         return { outcome: 'skipped', reason: 'package_expired' };
     }
 
+    // ALWAYS pull fresh live credits & appointment redemptions at execution time
     const [credits, redemptions] = await Promise.all([
         getServiceCredits(purchase.id),
         listPackageRedemptions(purchase.id)
     ]);
 
-    if (rule.skipIfExhausted) {
+    if (rule.skipIfExhausted === true) {
         const remainingForRule = rule.serviceId
             ? (credits.find((c) => String(c.serviceId) === String(rule.serviceId))?.remainingQty ?? 0)
             : credits.reduce((s, c) => s + Number(c.remainingQty || 0), 0);
@@ -366,7 +505,7 @@ async function executeClaimedScheduledEvent(ev) {
         }
     }
 
-    if (rule.skipIfBooked) {
+    if (rule.skipIfBooked === true) {
         const activeRedemptions = redemptions.filter((r) => r.status === 'confirmed');
         const hasBooking = rule.serviceId
             ? activeRedemptions.some((r) => String(r.serviceId) === String(rule.serviceId) && (!r.appointmentDate || r.appointmentDate >= todayInStore))
@@ -387,8 +526,10 @@ async function executeClaimedScheduledEvent(ev) {
         purchase,
         credits,
         redemption,
+        redemptions,
         rule,
-        programDay: ev.programDay
+        programDay: ev.programDay,
+        scheduledDate: ev.scheduledDate
     });
 
     const result = await sendDatacxEvent({
@@ -426,12 +567,74 @@ async function executeClaimedScheduledEvent(ev) {
 }
 
 /**
+ * Detects newly expired packages & past confirmed appointments and emits their
+ * corresponding lifecycle events (`package_expired`, `booking_completed`).
+ */
+async function processLifecycleTransitions({ shop = null } = {}) {
+    const summary = { expiredPackages: 0, completedAppointments: 0 };
+
+    try {
+        const activePurchases = await listActiveExpiredPurchases(shop);
+        const storeCache = new Map();
+        const loadStore = async (s) => {
+            if (!storeCache.has(s)) {
+                storeCache.set(s, await getStoreSettings(s, { allowEnvFallback: false }));
+            }
+            return storeCache.get(s);
+        };
+
+        for (const p of activePurchases) {
+            const todayInStore = getTodayInTimezone(p.storeTimezone);
+            if (p.expiryDate && todayInStore > p.expiryDate) {
+                const updated = await updatePackagePurchase(p.id, { status: 'expired' });
+                const storeConfig = await loadStore(p.shop);
+                await emitPackageLifecycleEvent(storeConfig, updated || { ...p, status: 'expired' }, 'package_expired', {
+                    dedupeSuffix: 'status:expired'
+                }).catch(() => {});
+                summary.expiredPackages += 1;
+            }
+        }
+
+        const confirmedReds = await listPastConfirmedRedemptions(shop);
+        for (const r of confirmedReds) {
+            const purchase = await getPackagePurchase(r.purchaseId, r.shop);
+            if (!purchase) continue;
+            const todayInStore = getTodayInTimezone(purchase.storeTimezone);
+            if (r.appointmentDate && r.appointmentDate < todayInStore) {
+                const updatedRed = await updatePackageRedemption(r.id, { status: 'completed' });
+                const storeConfig = await loadStore(r.shop);
+                await emitPackageLifecycleEvent(storeConfig, purchase, 'booking_completed', {
+                    redemption: updatedRed || { ...r, status: 'completed' },
+                    dedupeSuffix: `completed:${r.id}`
+                }).catch(() => {});
+                summary.completedAppointments += 1;
+            }
+        }
+    } catch (err) {
+        console.warn('[Scheduler] Lifecycle transitions warning:', err.message);
+    }
+
+    return summary;
+}
+
+/**
  * Main persistent scheduler entrypoint (invoked by Vercel Cron, external cron,
  * Day-0 activation, or Admin "Run Scheduler Now").
  */
-async function processDueScheduledEvents({ shop = null, nowDate = new Date(), limit = 50 } = {}) {
+async function processDueScheduledEvents({ shop = null, nowDate = new Date(), limit = 50, checkLifecycleTransitions = true } = {}) {
+    const lifecycle = checkLifecycleTransitions
+        ? await processLifecycleTransitions({ shop })
+        : { expiredPackages: 0, completedAppointments: 0 };
+
     const claimed = await claimDueScheduledEvents({ shop, nowDate, limit });
-    const stats = { processed: claimed.length, sent: 0, failed: 0, skipped: 0, details: [] };
+    const stats = {
+        processed: claimed.length,
+        sent: 0,
+        failed: 0,
+        skipped: 0,
+        lifecycle,
+        details: []
+    };
 
     for (const ev of claimed) {
         try {
@@ -494,6 +697,7 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
         customerName: 'Sample Customer',
         customerEmail: 'customer@example.com',
         customerPhone: '+15550101234',
+        shopifyCustomerId: 'gid://shopify/Customer/1001',
         simplybookClientId: '1001',
         simplybookInstanceId: 'inst_preview_1',
         purchaseDate: getTodayInTimezone(timezone),
@@ -513,24 +717,29 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
         discountValue: 0,
         paymentMethod: 'stripe',
         paymentStatus: 'paid',
-        transactionId: 'cs_test_preview'
+        transactionId: 'cs_test_preview',
+        packageSnapshot: packageObj || {}
     };
 
     const sampleCredits = (packageObj?._includedServices || []).map((s) => ({
         serviceId: String(s.serviceId),
         serviceName: s.name,
+        serviceDuration: s.duration ?? null,
         totalQty: Number(s.qty || 1),
         usedQty: 0,
         remainingQty: Number(s.qty || 1)
     }));
 
-    const allRules = await listAutomationRules(shop, { enabledOnly: false });
+    const allRules = await listAutomationRules(shop, { enabledOnly: false, ruleScope: 'package' });
     const targetRules = ruleId
         ? allRules.filter((r) => r.id === ruleId)
         : allRules.filter((r) => r.enabled && (!r.packageId || String(r.packageId) === String(samplePurchase.packageId)));
 
     const timeline = [];
     for (const rule of targetRules) {
+        if (!['purchase_date', 'package_start_date', 'package_activated'].includes(rule.triggerReference)) {
+            continue;
+        }
         const entries = computeRuleScheduleEntries(rule, samplePurchase);
         for (const entry of entries) {
             const samplePayload = buildDatacxTrackPayload({
@@ -538,8 +747,10 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
                 storeConfig,
                 purchase: samplePurchase,
                 credits: sampleCredits,
+                redemptions: [],
                 rule,
                 programDay: entry.programDay,
+                scheduledDate: entry.scheduledDate,
                 isTest: true
             });
             timeline.push({
@@ -551,6 +762,7 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
                 scheduledDate: entry.scheduledDate,
                 scheduledFor: entry.scheduledFor,
                 clampedToExpiry: entry.clampedToExpiry,
+                afterExpiry: entry.afterExpiry,
                 responsibleTeam: rule.responsibleTeam,
                 samplePayload
             });
@@ -570,9 +782,9 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
 }
 
 /**
- * Dynamically seeds editable automation rules matching the attached 3-Month & 6-Month
- * wellness program timelines, mapped dynamically onto the store's live SimplyBook packages
- * & services (never hardcoded at runtime—every rule is saved in PostgreSQL and fully editable!).
+ * Dynamically seeds editable package automation rules matching the 3-Month & 6-Month
+ * wellness program timelines plus package lifecycle rules.
+ * Every rule is persisted in PostgreSQL and fully editable—no hardcoded runtime conditions.
  */
 async function seedRecommendedProgramRules(shop, livePackages = []) {
     const created = [];
@@ -596,10 +808,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: [0],
                 serviceId: initialSvc?.serviceId || null,
                 responsibleTeam: 'SimplyBook / Brevo',
-                description: 'Purchase confirmation, welcome notification, internal Customer Care alert, and initial consultation booking URL.',
-                includeBookingUrls: true,
-                respectExpiry: true,
-                expiryBehavior: 'clamp_to_expiry'
+                description: 'Purchase confirmation, welcome notification, internal Customer Care alert, and dynamic consultation booking URLs.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Day 0–1 Welcome Call`,
@@ -610,9 +820,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 rangeMode: 'start_day',
                 serviceId: initialSvc?.serviceId || null,
                 responsibleTeam: 'Customer Care',
-                description: 'Welcome call to introduce the program, explain the process, and assist scheduling the initial consultation.',
-                includeBookingUrls: true,
-                respectExpiry: true
+                description: 'Welcome call event to introduce the program and assist with scheduling the initial consultation.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Day 2–3 Initial Consultation`,
@@ -623,10 +832,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 rangeMode: 'start_day',
                 serviceId: initialSvc?.serviceId || null,
                 responsibleTeam: 'Vaidya',
-                description: '60-minute initial personalized consultation reminder & booking link.',
-                includeBookingUrls: true,
-                skipIfExhausted: false,
-                respectExpiry: true
+                description: 'Scheduled initial consultation milestone event with dynamic booking link.',
+                includeBookingUrls: true
             },
             ...(isSixMonth ? [{
                 name: `${pkg.name} — Day 3 Complimentary Wellness Kit Dispatch`,
@@ -635,9 +842,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: [3],
                 serviceId: null,
                 responsibleTeam: 'Customer Care / Shopify',
-                description: 'Dispatch complimentary Bio Purification / wellness kit recommended by the Vaidya.',
-                includeBookingUrls: false,
-                respectExpiry: true
+                description: 'Complimentary Bio Purification / wellness kit dispatch notification.',
+                includeBookingUrls: false
             }] : []),
             {
                 name: `${pkg.name} — Day 3–5 Personalized Meal Plan Delivery`,
@@ -648,9 +854,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 rangeMode: 'start_day',
                 serviceId: null,
                 responsibleTeam: 'Vaidya',
-                description: 'Delivery of personalized meal plan based on the initial consultation.',
-                includeBookingUrls: false,
-                respectExpiry: true
+                description: 'Personalized meal plan delivery milestone event.',
+                includeBookingUrls: false
             },
             {
                 name: `${pkg.name} — Follow-Up Consultation Booking Reminders`,
@@ -659,11 +864,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: isSixMonth ? [10, 25, 100, 145, 160] : [10, 25],
                 serviceId: followupSvc?.serviceId || null,
                 responsibleTeam: 'Brevo',
-                description: 'Email automation reminder with dynamic booking link to schedule the next follow-up consultation.',
-                includeBookingUrls: true,
-                skipIfExhausted: true,
-                respectExpiry: true,
-                expiryBehavior: 'clamp_to_expiry'
+                description: 'Follow-up consultation booking reminder event with live remaining credits and booking link.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Health Coach Check-Ins`,
@@ -672,10 +874,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: isSixMonth ? [15, 30, 105, 150, 165] : [15, 30],
                 serviceId: followupSvc?.serviceId || null,
                 responsibleTeam: 'Health Coach',
-                description: 'Health Coach check-in to review wellness routines, answer questions, and confirm upcoming follow-up appointments.',
-                includeBookingUrls: true,
-                respectExpiry: true,
-                expiryBehavior: 'clamp_to_expiry'
+                description: 'Health Coach check-in milestone event with live appointment and credit properties.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Follow-Up Vaidya Consultation Reminders`,
@@ -684,11 +884,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: isSixMonth ? [45, 90, 135, 180] : [45, 90],
                 serviceId: followupSvc?.serviceId || null,
                 responsibleTeam: 'Vaidya',
-                description: '30-minute follow-up consultation milestone with automated reminder & booking link.',
-                includeBookingUrls: true,
-                skipIfExhausted: true,
-                respectExpiry: true,
-                expiryBehavior: 'clamp_to_expiry'
+                description: 'Follow-up Vaidya consultation milestone event with dynamic booking link.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Customer Care Check-Ins`,
@@ -697,10 +894,8 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: [60, 75],
                 serviceId: followupSvc?.serviceId || null,
                 responsibleTeam: 'Customer Care',
-                description: 'Customer experience check-in to understand progress, support needs, and confirm upcoming follow-ups.',
-                includeBookingUrls: true,
-                respectExpiry: true,
-                expiryBehavior: 'clamp_to_expiry'
+                description: 'Customer Care check-in milestone event.',
+                includeBookingUrls: true
             },
             {
                 name: `${pkg.name} — Day ${isSixMonth ? 181 : 91} Program Completion Feedback`,
@@ -709,18 +904,21 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
                 dayOffsets: [isSixMonth ? 181 : 91],
                 serviceId: null,
                 responsibleTeam: 'Customer Care',
-                description: 'Program completion feedback and discussion around continued wellness support.',
-                includeBookingUrls: false,
-                respectExpiry: false,
-                expiryBehavior: 'send_after_expiry'
+                description: 'Program completion feedback event.',
+                includeBookingUrls: false
             }
         ];
 
         for (const spec of rulesSpec) {
             const rule = await saveAutomationRule(shop, {
                 ...spec,
+                ruleScope: 'package',
                 packageId: String(pkg.id),
                 enabled: true,
+                respectExpiry: false,
+                expiryBehavior: 'send_after_expiry',
+                skipIfExhausted: false,
+                skipIfBooked: false,
                 propertyMappings: [
                     { key: 'program_slug', mode: 'static', value: slug }
                 ]
@@ -729,6 +927,129 @@ async function seedRecommendedProgramRules(shop, livePackages = []) {
         }
     }
 
+    // Editable store-wide package lifecycle rules (applies to all packages)
+    const lifecycleSpecs = [
+        {
+            name: 'Package Appointment Booked',
+            eventName: 'package_appointment_booked',
+            triggerReference: 'appointment_booked',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a customer books a consultation using a package credit.',
+            includeBookingUrls: true
+        },
+        {
+            name: 'Package Appointment Rescheduled',
+            eventName: 'package_booking_rescheduled',
+            triggerReference: 'booking_rescheduled',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a package consultation appointment is rescheduled in SimplyBook.',
+            includeBookingUrls: true
+        },
+        {
+            name: 'Package Appointment Cancelled',
+            eventName: 'package_booking_cancelled',
+            triggerReference: 'booking_cancelled',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a package consultation appointment is cancelled and credit is refunded.',
+            includeBookingUrls: true
+        },
+        {
+            name: 'Package Appointment Completed',
+            eventName: 'package_booking_completed',
+            triggerReference: 'booking_completed',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent after a confirmed package appointment date has passed.',
+            includeBookingUrls: true
+        },
+        {
+            name: 'Package Credits Updated',
+            eventName: 'package_credits_updated',
+            triggerReference: 'package_credits_updated',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent whenever remaining package credits change (booking redemption or cancellation refund).',
+            includeBookingUrls: true
+        },
+        {
+            name: 'Package Expired',
+            eventName: 'package_expired',
+            triggerReference: 'package_expired',
+            responsibleTeam: 'Customer Care',
+            description: 'Sent when an active package passes its calendar expiry date.',
+            includeBookingUrls: false
+        }
+    ];
+
+    for (const spec of lifecycleSpecs) {
+        const rule = await saveAutomationRule(shop, {
+            ...spec,
+            ruleScope: 'package',
+            packageId: null,
+            serviceId: null,
+            dayOffsets: [0],
+            enabled: true,
+            respectExpiry: false,
+            expiryBehavior: 'send_after_expiry',
+            skipIfExhausted: false,
+            skipIfBooked: false
+        });
+        created.push(rule);
+    }
+
+    return created;
+}
+
+/**
+ * Dynamically seeds editable consultation lifecycle rules (separate from package rules).
+ */
+async function seedRecommendedConsultationRules(shop) {
+    const specs = [
+        {
+            name: 'Consultation Booking Confirmed',
+            eventName: 'consultation_booking_confirmed',
+            triggerReference: 'booking_confirmed',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent immediately when a standalone consultation booking is confirmed.'
+        },
+        {
+            name: 'Consultation Booking Rescheduled',
+            eventName: 'consultation_booking_rescheduled',
+            triggerReference: 'booking_rescheduled',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a standalone consultation appointment is rescheduled in SimplyBook.'
+        },
+        {
+            name: 'Consultation Booking Cancelled',
+            eventName: 'consultation_booking_cancelled',
+            triggerReference: 'booking_cancelled',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a standalone consultation appointment is cancelled in SimplyBook.'
+        },
+        {
+            name: 'Consultation Booking Completed',
+            eventName: 'consultation_booking_completed',
+            triggerReference: 'booking_completed',
+            responsibleTeam: 'SimplyBook / Brevo',
+            description: 'Sent when a standalone consultation appointment is marked completed.'
+        }
+    ];
+
+    const created = [];
+    for (const spec of specs) {
+        const rule = await saveAutomationRule(shop, {
+            ...spec,
+            ruleScope: 'consultation',
+            packageId: null,
+            serviceId: null,
+            dayOffsets: [0],
+            enabled: true,
+            includeBookingUrls: false,
+            respectExpiry: false,
+            expiryBehavior: 'send_after_expiry',
+            skipIfExhausted: false,
+            skipIfBooked: false
+        });
+        created.push(rule);
+    }
     return created;
 }
 
@@ -739,9 +1060,13 @@ module.exports = {
     computeRuleScheduleEntries,
     scheduleEventsForPackagePurchase,
     scheduleEventsForAppointment,
+    emitPackageLifecycleEvent,
+    emitConsultationLifecycleEvent,
     handlePackageStatusChange,
+    processLifecycleTransitions,
     processDueScheduledEvents,
     retryScheduledEventNow,
     previewAutomationTimeline,
-    seedRecommendedProgramRules
+    seedRecommendedProgramRules,
+    seedRecommendedConsultationRules
 };

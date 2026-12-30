@@ -119,12 +119,22 @@ function parsePackagePricing(pkg, storeConfig) {
  * Dynamically fetches all active, visible, and purchasable packages from SimplyBook's
  * public v2 catalog endpoint: GET https://<companyLogin>.simplybook.me/v2/ext/package/
  */
-async function fetchActiveSimplyBookPackages(storeConfig) {
+async function fetchActiveSimplyBookPackages(storeConfig, servicesMap = null) {
     const companyLogin = (storeConfig?.simplybookCompanyLogin || '').trim();
     if (!companyLogin) {
         const err = new Error('SimplyBook company login is not configured for this store.');
         err.statusCode = 503;
         throw err;
+    }
+
+    const svcLookup = {};
+    if (servicesMap && typeof servicesMap === 'object') {
+        const list = Array.isArray(servicesMap) ? servicesMap : Object.values(servicesMap);
+        for (const s of list) {
+            if (s && s.id !== undefined && s.id !== null) {
+                svcLookup[String(s.id)] = s;
+            }
+        }
     }
 
     const url = `https://${encodeURIComponent(companyLogin)}.simplybook.me/v2/ext/package/`;
@@ -154,12 +164,20 @@ async function fetchActiveSimplyBookPackages(storeConfig) {
         const includedServices = Array.isArray(pkg.services)
             ? pkg.services
                 .filter((s) => s && !isFlagDisabled(s.is_visible))
-                .map((s) => ({
-                    id: String(s.id ?? ''),
-                    serviceId: String(s.service_id ?? ''),
-                    name: String(s.name || '').trim(),
-                    qty: Math.max(1, parseInt(s.qty, 10) || 1)
-                }))
+                .map((s) => {
+                    const sid = String(s.service_id ?? '');
+                    const matchedSvc = svcLookup[sid] || s.service || null;
+                    const durNum = matchedSvc?.duration !== undefined && matchedSvc?.duration !== null
+                        ? parseInt(matchedSvc.duration, 10)
+                        : null;
+                    return {
+                        id: String(s.id ?? ''),
+                        serviceId: sid,
+                        name: String(s.name || '').trim(),
+                        qty: Math.max(1, parseInt(s.qty, 10) || 1),
+                        duration: Number.isFinite(durNum) && durNum > 0 ? durNum : null
+                    };
+                })
                 .filter((s) => s.serviceId && s.name)
             : [];
 
@@ -494,30 +512,73 @@ function verifyPackageBookingToken(token, expectedShop = null) {
     };
 }
 
+/**
+ * Resolves the customer-facing storefront origin for generated booking links.
+ * Priority:
+ *  1. Explicitly configured `storeConfig.storefrontDomain` (e.g. https://mapi.com)
+ *  2. Custom domain origin inferred from `bookingSuccessUrl` or `bookingCancelUrl` (ignoring *.myshopify.com)
+ *  3. Fallback to `https://<shop>` only when no custom storefront domain is configured
+ */
+function resolveStorefrontOrigin(storeConfig, fallbackShop = '') {
+    const explicit = String(storeConfig?.storefrontDomain || '').trim();
+    if (explicit) {
+        try {
+            const parsed = new URL(/^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`);
+            return parsed.origin;
+        } catch {}
+    }
+
+    for (const candidate of [storeConfig?.bookingSuccessUrl, storeConfig?.bookingCancelUrl]) {
+        if (!candidate || typeof candidate !== 'string') continue;
+        try {
+            const parsed = new URL(candidate.trim());
+            if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !/\.myshopify\.com$/i.test(parsed.hostname)) {
+                return parsed.origin;
+            }
+        } catch {}
+    }
+
+    const shop = String(storeConfig?.shop || fallbackShop || '').trim();
+    return shop ? `https://${shop}` : '';
+}
+
 function buildDynamicBookingUrls(storeConfig, purchase, credits = []) {
     const shop = storeConfig?.shop || purchase.shop;
     const basePath = (storeConfig?.bookingPagePath || '/pages/booking-appointment').trim();
+    const storefrontOrigin = resolveStorefrontOrigin(storeConfig, shop);
     const fullBase = /^https?:\/\//i.test(basePath)
         ? basePath
-        : `https://${shop}${basePath.startsWith('/') ? basePath : `/${basePath}`}`;
+        : `${storefrontOrigin}${basePath.startsWith('/') ? basePath : `/${basePath}`}`;
+
+    const snapshotServices = Array.isArray(purchase?.packageSnapshot?._includedServices)
+        ? purchase.packageSnapshot._includedServices
+        : [];
+    const durationBySvcId = {};
+    for (const s of snapshotServices) {
+        if (s?.serviceId && s?.duration) {
+            durationBySvcId[String(s.serviceId)] = Number(s.duration);
+        }
+    }
 
     const urlsByServiceId = {};
     const urlsList = [];
 
     for (const credit of credits) {
+        const sid = String(credit.serviceId);
         const token = createPackageBookingToken({
             shop,
             purchaseId: purchase.id,
-            serviceId: credit.serviceId,
+            serviceId: sid,
             customerEmail: purchase.customerEmail,
             expiryDate: purchase.expiryDate
         });
         const sep = fullBase.includes('?') ? '&' : '?';
-        const url = `${fullBase}${sep}service_id=${encodeURIComponent(credit.serviceId)}&pkg_token=${encodeURIComponent(token)}`;
-        urlsByServiceId[String(credit.serviceId)] = url;
+        const url = `${fullBase}${sep}service_id=${encodeURIComponent(sid)}&pkg_token=${encodeURIComponent(token)}`;
+        urlsByServiceId[sid] = url;
         urlsList.push({
-            service_id: String(credit.serviceId),
+            service_id: sid,
             service_name: credit.serviceName,
+            service_duration: credit.serviceDuration ?? durationBySvcId[sid] ?? null,
             total_qty: credit.totalQty,
             used_qty: credit.usedQty,
             remaining_qty: credit.remainingQty,
@@ -525,10 +586,16 @@ function buildDynamicBookingUrls(storeConfig, purchase, credits = []) {
         });
     }
 
+    const initialEntry = urlsList.find((u) => !/follow/i.test(u.service_name)) || urlsList[0] || null;
+    const followupEntry = urlsList.find((u) => /follow/i.test(u.service_name)) || (urlsList.length > 1 ? urlsList[1] : null);
+
     return {
+        storefrontOrigin,
         byServiceId: urlsByServiceId,
         list: urlsList,
-        primaryUrl: urlsList[0]?.booking_url || ''
+        primaryUrl: initialEntry?.booking_url || urlsList[0]?.booking_url || '',
+        initialUrl: initialEntry?.booking_url || '',
+        followupUrl: followupEntry?.booking_url || ''
     };
 }
 
@@ -537,6 +604,7 @@ module.exports = {
     formatPackageDuration,
     calculateCalendarExpiryDate,
     addDaysIso,
+    resolveStorefrontOrigin,
     fetchActiveSimplyBookPackages,
     findOrCreateSimplyBookClient,
     activatePackageInSimplyBook,

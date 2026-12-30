@@ -18,9 +18,17 @@ const {
     consumeServiceCreditAtomic,
     refundServiceCreditAtomic,
     findRedemptionByIdempotencyKey,
-    createPackageRedemption
+    findRedemptionByBookingId,
+    createPackageRedemption,
+    updatePackageRedemption,
+    listPackageRedemptions
 } = require('./packages.db');
-const { readClientSession } = require('./client-auth.service');
+const {
+    readClientSession,
+    isClientLoginRequired,
+    buildSimplyBookAuthorizedClientData,
+    isClientAuthRequiredRpcError
+} = require('./client-auth.service');
 const {
     calculateCalendarExpiryDate,
     fetchActiveSimplyBookPackages,
@@ -34,6 +42,8 @@ const {
     getTodayInTimezone,
     scheduleEventsForPackagePurchase,
     scheduleEventsForAppointment,
+    emitPackageLifecycleEvent,
+    emitConsultationLifecycleEvent,
     processDueScheduledEvents
 } = require('./scheduler.service');
 const {
@@ -47,12 +57,12 @@ const { PUBLIC_BASE_URL } = require('./shopify');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function isPhase2SimplyBookActivationEnabled() {
+function isSimplyBookNativePackageActivationEnabled() {
     return process.env.ENABLE_SIMPLYBOOK_PACKAGE_ACTIVATION === 'true';
 }
 
-function isPhase2PackageRedemptionEnabled() {
-    return process.env.ENABLE_PACKAGE_REDEMPTION === 'true';
+function isPackageRedemptionDisabled() {
+    return process.env.DISABLE_PACKAGE_REDEMPTION === 'true';
 }
 
 function appendQueryParam(urlStr, key, value, encodeValue = true) {
@@ -64,9 +74,8 @@ function appendQueryParam(urlStr, key, value, encodeValue = true) {
 /**
  * Activates a paid (or $0/100%-coupon) package purchase atomically:
  * - Prevents duplicate activation across concurrent webhook + return-URL calls.
- * - Activates/syncs client & package with SimplyBook (never auto-books consultation slots).
- * - Initializes service credit balances per included service.
- * - Generates dynamic booking URLs & enqueues/dispatches configured DataCX automation rules.
+ * - Initializes per-service credit balances (never auto-books consultation slots).
+ * - Generates customer-facing dynamic booking URLs & enqueues/dispatches configured DataCX rules.
  */
 async function activatePaidPackagePurchase(storeConfig, purchaseId, {
     paymentMethod,
@@ -117,15 +126,13 @@ async function activatePaidPackagePurchase(storeConfig, purchaseId, {
             transactionId: transactionId || purchase.transactionId || `free_${purchase.id}`
         });
 
-        // Phase 1: Connector-managed activation (SimplyBook native package activation is held for Phase 2;
-        // no SimplyBook Admin Login/Password is required in Phase 1).
         let syncResult = {
             simplybookClientId: updatedBeforeSync.simplybookClientId || null,
             simplybookInstanceId: null,
-            syncStatus: 'phase1_connector_activated',
+            syncStatus: 'connector_ledger_active',
             syncError: null
         };
-        if (isPhase2SimplyBookActivationEnabled()) {
+        if (isSimplyBookNativePackageActivationEnabled()) {
             syncResult = await activatePackageInSimplyBook(storeConfig, updatedBeforeSync);
         }
 
@@ -136,12 +143,10 @@ async function activatePaidPackagePurchase(storeConfig, purchaseId, {
             simplybookSyncError: syncResult.syncError
         });
 
-        // Initialize per-service credit ledger from the purchased package's included services
         const includedServices = activatedPurchase.packageSnapshot?._includedServices || [];
         const credits = await initializeServiceCredits(activatedPurchase.id, shop, includedServices);
         const bookingUrls = buildDynamicBookingUrls(storeConfig, activatedPurchase, credits);
 
-        // Enqueue day-wise automation rules & dispatch Day 0 / package_activated events
         const automation = await scheduleEventsForPackagePurchase(storeConfig, activatedPurchase, {
             dispatchImmediate: true
         });
@@ -179,8 +184,7 @@ async function cancelPendingPackagePurchase(storeConfig, purchaseId, { attemptKe
 }
 
 /**
- * Factory creating the packages & package-redemption routers, reusing the existing
- * SimplyBook RPC helpers from simplybook-rpc.router.js without duplicating RPC logic.
+ * Factory creating the packages, package-redemption, SimplyBook webhook, and cron routers.
  */
 function createPackagesRouter(rpcDeps) {
     const {
@@ -199,13 +203,23 @@ function createPackagesRouter(rpcDeps) {
     const proxyRouter = express.Router();
     const cronRouter = express.Router();
 
+    async function fetchPackagesWithServiceDurations(storeConfig) {
+        const [rawServicesRes] = await Promise.allSettled([
+            callSimplyBook(storeConfig, 'getEventList', [], true)
+        ]);
+        const servicesMap = rawServicesRes.status === 'fulfilled' && rawServicesRes.value
+            ? rawServicesRes.value
+            : null;
+        return fetchActiveSimplyBookPackages(storeConfig, servicesMap);
+    }
+
     // 1. Dynamic Package Listing
     proxyRouter.get('/packages', async (req, res) => {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         try {
             const { shop, storeConfig } = await resolveStoreContext(req);
             const [packages, companyDetails] = await Promise.all([
-                fetchActiveSimplyBookPackages(storeConfig),
+                fetchPackagesWithServiceDurations(storeConfig),
                 fetchCompanyDetails(storeConfig)
             ]);
             const providers = getPaymentProvidersStatus(storeConfig);
@@ -241,7 +255,7 @@ function createPackagesRouter(rpcDeps) {
             }
 
             const { storeConfig } = await resolveStoreContext(req);
-            const packages = await fetchActiveSimplyBookPackages(storeConfig);
+            const packages = await fetchPackagesWithServiceDurations(storeConfig);
             const pkg = packages.find((p) => String(p.id) === packageId);
             if (!pkg) {
                 return res.status(404).json({ success: false, error: 'Selected package was not found or is inactive.' });
@@ -301,7 +315,7 @@ function createPackagesRouter(rpcDeps) {
             }
 
             const [packages, companyDetails] = await Promise.all([
-                fetchActiveSimplyBookPackages(storeConfig),
+                fetchPackagesWithServiceDurations(storeConfig),
                 fetchCompanyDetails(storeConfig)
             ]);
 
@@ -367,7 +381,6 @@ function createPackagesRouter(rpcDeps) {
                 }
             }
 
-            // Composite idempotency protection (prevents duplicate purchases & payment sessions)
             const rawKey = String(req.body?.idempotencyKey || '').trim().slice(0, 96);
             const fp = crypto
                 .createHash('sha256')
@@ -389,7 +402,6 @@ function createPackagesRouter(rpcDeps) {
             }
             attemptClaimed = true;
 
-            // Persist pending_payment purchase (does NOT activate or book any slots yet!)
             const purchase = await createPackagePurchase({
                 shop: shop || 'default',
                 packageId: pkg.id,
@@ -418,7 +430,6 @@ function createPackagesRouter(rpcDeps) {
                 packageSnapshot: pkg
             });
 
-            // Free package ($0) or 100%-discount coupon activates immediately without payment
             if (isFree) {
                 const activated = await activatePaidPackagePurchase(storeConfig, purchase.id, {
                     paymentMethod: 'free',
@@ -459,7 +470,6 @@ function createPackagesRouter(rpcDeps) {
                 return res.json(freeResponse);
             }
 
-            // Paid package: create direct Stripe Checkout Session or PayPal Order
             const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
             const cancelToken = signToken(
                 {
@@ -561,20 +571,21 @@ function createPackagesRouter(rpcDeps) {
         }
     });
 
-    // 4. Verify Dynamic Service Booking URL Token (Phase 2 — held behind ENABLE_PACKAGE_REDEMPTION)
+    // 4. Verify Dynamic Service Booking URL Token (Enabled by default)
     proxyRouter.get('/package-booking/verify', async (req, res) => {
         res.set('Cache-Control', 'no-store');
-        if (!isPhase2PackageRedemptionEnabled()) {
+        if (isPackageRedemptionDisabled()) {
             return res.status(503).json({
                 success: false,
                 code: 'PACKAGE_REDEMPTION_ON_HOLD',
-                error: 'Appointment booking through package links will be enabled in Phase 2.'
+                error: 'Appointment booking through package links is currently disabled.'
             });
         }
         try {
             const { shop, storeConfig } = await resolveStoreContext(req);
             const token = typeof req.query.pkg_token === 'string' ? req.query.pkg_token.trim() : '';
             const verifyEmail = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+            const clientSession = readClientSession(req, shop);
 
             const decoded = verifyPackageBookingToken(token, shop);
             if (!decoded) {
@@ -590,7 +601,6 @@ function createPackagesRouter(rpcDeps) {
                 return res.status(404).json({ success: false, code: 'PACKAGE_NOT_FOUND', error: 'Purchased package record was not found.' });
             }
 
-            // Reconcile against SimplyBook when synced
             await syncPackageFromSimplyBook(storeConfig, purchase).catch(() => null);
 
             const todayInStore = getTodayInTimezone(purchase.storeTimezone);
@@ -610,12 +620,19 @@ function createPackagesRouter(rpcDeps) {
                 });
             }
 
-            // If email is provided, enforce owner identity match (blocks forwarded links)
-            if (verifyEmail && verifyEmail !== purchase.customerEmail.toLowerCase()) {
+            const ownerEmail = purchase.customerEmail.toLowerCase();
+            if (verifyEmail && verifyEmail !== ownerEmail) {
                 return res.status(403).json({
                     success: false,
                     code: 'EMAIL_MISMATCH',
                     error: 'This booking link belongs to a different customer email address and cannot be transferred.'
+                });
+            }
+            if (clientSession?.email && clientSession.email.toLowerCase() !== ownerEmail) {
+                return res.status(403).json({
+                    success: false,
+                    code: 'OWNER_EMAIL_MISMATCH',
+                    error: 'You are signed in with a different email address than the package owner. Please sign out and sign in with the email used to purchase this package.'
                 });
             }
 
@@ -636,14 +653,21 @@ function createPackagesRouter(rpcDeps) {
                 });
             }
 
-            // Mask owner email hint so the real owner recognizes it without leaking full PII publicly
-            const [localPart, domainPart] = purchase.customerEmail.split('@');
+            const snapshotSvc = (purchase.packageSnapshot?._includedServices || []).find(
+                (s) => String(s.serviceId) === String(svcCredit.serviceId)
+            );
+
+            const [localPart, domainPart] = ownerEmail.split('@');
             const emailHint = localPart && domainPart
                 ? `${localPart.slice(0, 2)}***@${domainPart}`
                 : '***';
 
+            const ownerEmailMatched = Boolean(clientSession?.email && clientSession.email.toLowerCase() === ownerEmail);
+
             return res.json({
                 success: true,
+                authenticated: Boolean(clientSession?.clientId),
+                ownerEmailMatched,
                 purchase: {
                     id: purchase.id,
                     packageId: purchase.packageId,
@@ -658,6 +682,7 @@ function createPackagesRouter(rpcDeps) {
                 service: {
                     serviceId: svcCredit.serviceId,
                     serviceName: svcCredit.serviceName,
+                    serviceDuration: snapshotSvc?.duration ?? null,
                     totalCredits: svcCredit.totalQty,
                     usedCredits: svcCredit.usedQty,
                     remainingCredits: svcCredit.remainingQty
@@ -668,13 +693,13 @@ function createPackagesRouter(rpcDeps) {
         }
     });
 
-    // 5. Redeem Package Credit & Book Consultation in SimplyBook (Phase 2 — held behind ENABLE_PACKAGE_REDEMPTION)
+    // 5. Redeem Package Credit & Book Consultation in SimplyBook ($0 charge, verified owner only)
     proxyRouter.post('/package-booking/redeem', async (req, res) => {
-        if (!isPhase2PackageRedemptionEnabled()) {
+        if (isPackageRedemptionDisabled()) {
             return res.status(503).json({
                 success: false,
                 code: 'PACKAGE_REDEMPTION_ON_HOLD',
-                error: 'Appointment booking through package links will be enabled in Phase 2.'
+                error: 'Appointment booking through package links is currently disabled.'
             });
         }
         let creditConsumed = false;
@@ -683,6 +708,7 @@ function createPackagesRouter(rpcDeps) {
 
         try {
             const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
             const token = String(req.body?.pkgToken || req.body?.pkg_token || '').trim();
             const decoded = verifyPackageBookingToken(token, shop);
             if (!decoded) {
@@ -698,9 +724,9 @@ function createPackagesRouter(rpcDeps) {
             const date = String(req.body?.date || '').trim();
             const time = String(req.body?.time || '').trim();
             const clientData = req.body?.clientData && typeof req.body.clientData === 'object' ? req.body.clientData : {};
-            const submittedEmail = String(clientData.email || '').trim().toLowerCase();
-            const submittedName = String(clientData.name || '').trim();
-            const submittedPhone = String(clientData.phone || '').trim();
+            const submittedEmail = String(clientData.email || clientSession?.email || '').trim().toLowerCase();
+            const submittedName = String(clientData.name || clientSession?.name || '').trim();
+            const submittedPhone = String(clientData.phone || clientSession?.phone || '').trim();
             const rawIdemp = String(req.body?.idempotencyKey || '').trim().slice(0, 96);
 
             if (!unitId || !ISO_DATE_RE.test(date) || !time) {
@@ -710,7 +736,6 @@ function createPackagesRouter(rpcDeps) {
                 return res.status(400).json({ success: false, error: 'Please enter your full name and email address.' });
             }
 
-            // Enforce service belongs to the signed package token
             if (eventId !== String(decoded.serviceId)) {
                 return res.status(403).json({
                     success: false,
@@ -724,16 +749,36 @@ function createPackagesRouter(rpcDeps) {
                 return res.status(404).json({ success: false, error: 'Purchased package not found.' });
             }
 
-            // Anti-forwarding protection: verified email MUST match package owner!
-            if (submittedEmail !== purchase.customerEmail.toLowerCase() || submittedEmail !== decoded.ownerEmail) {
+            const ownerEmail = purchase.customerEmail.toLowerCase();
+
+            // Enforce authenticated session when SimplyBook Client Login is enabled
+            const loginRequired = await isClientLoginRequired(storeConfig, callSimplyBook).catch(() => false);
+            if (loginRequired && !clientSession?.clientId) {
+                return res.status(401).json({
+                    success: false,
+                    code: 'CLIENT_AUTH_REQUIRED',
+                    requireClientAuth: true,
+                    error: 'Please sign in with the email address that purchased this package to confirm your appointment.'
+                });
+            }
+
+            // Anti-forwarding protection: verified session AND submitted email MUST match package owner!
+            if (submittedEmail !== ownerEmail || submittedEmail !== decoded.ownerEmail) {
                 return res.status(403).json({
                     success: false,
                     code: 'OWNER_EMAIL_MISMATCH',
                     error: 'This booking link can only be used with the email address that purchased the package.'
                 });
             }
+            if (clientSession?.email && clientSession.email.toLowerCase() !== ownerEmail) {
+                return res.status(403).json({
+                    success: false,
+                    code: 'OWNER_EMAIL_MISMATCH',
+                    error: 'Your signed-in account does not match the package owner. Please sign in with the package owner email.'
+                });
+            }
 
-            // Package validity & expiry check
+            // Package validity window check (notification days NEVER restrict booking dates!)
             const todayInStore = getTodayInTimezone(purchase.storeTimezone);
             if (purchase.status !== 'active') {
                 return res.status(403).json({ success: false, code: 'PACKAGE_INACTIVE', error: `This package is ${purchase.status}.` });
@@ -741,6 +786,13 @@ function createPackagesRouter(rpcDeps) {
             if (purchase.expiryDate && todayInStore > purchase.expiryDate) {
                 await updatePackagePurchase(purchase.id, { status: 'expired' });
                 return res.status(403).json({ success: false, code: 'PACKAGE_EXPIRED', error: `This package expired on ${purchase.expiryDate}.` });
+            }
+            if (purchase.startDate && date < purchase.startDate) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'DATE_BEFORE_START',
+                    error: `Please choose an appointment date on or after your package start date (${purchase.startDate}).`
+                });
             }
             if (purchase.expiryDate && date > purchase.expiryDate) {
                 return res.status(400).json({
@@ -772,10 +824,11 @@ function createPackagesRouter(rpcDeps) {
             }
 
             // Validate SimplyBook intake form fields & live slot availability BEFORE consuming credit
-            const [intakeRes, matrixRes, unitsRes] = await Promise.allSettled([
+            const [intakeRes, matrixRes, unitsRes, eventsRes] = await Promise.allSettled([
                 callSimplyBook(storeConfig, 'getAdditionalFields', [eventId], true),
                 callSimplyBook(storeConfig, 'getStartTimeMatrix', [date, date, eventId, unitId, 1]),
-                callSimplyBook(storeConfig, 'getUnitList', [], true)
+                callSimplyBook(storeConfig, 'getUnitList', [], true),
+                callSimplyBook(storeConfig, 'getEventList', [], true)
             ]);
 
             if (matrixRes.status === 'rejected') throw matrixRes.reason;
@@ -826,17 +879,19 @@ function createPackagesRouter(rpcDeps) {
             consumedPurchaseId = purchase.id;
             consumedServiceId = eventId;
 
-            // Book & confirm appointment in SimplyBook (using locked package owner email)
+            const sbClientPayload = buildSimplyBookAuthorizedClientData(storeConfig, clientSession, {
+                name: submittedName,
+                email: purchase.customerEmail,
+                phone: submittedPhone || purchase.customerPhone || ''
+            });
+
+            // Book & confirm appointment in SimplyBook ($0 charge — covered by package credit)
             const rawBooking = await callSimplyBook(storeConfig, 'book', [
                 eventId,
                 unitId,
                 date,
                 time,
-                {
-                    name: submittedName,
-                    email: purchase.customerEmail,
-                    phone: submittedPhone || purchase.customerPhone || ''
-                },
+                sbClientPayload,
                 resolvedFields,
                 1
             ]);
@@ -863,12 +918,19 @@ function createPackagesRouter(rpcDeps) {
 
             const unitsObj = unitsRes.status === 'fulfilled' && unitsRes.value ? unitsRes.value : {};
             const providerName = unitsObj[unitId]?.name || Object.values(unitsObj).find((u) => String(u?.id) === unitId)?.name || '';
+            const eventsObj = eventsRes.status === 'fulfilled' && eventsRes.value ? eventsRes.value : {};
+            const sbSvc = eventsObj[eventId] || Object.values(eventsObj).find((s) => String(s?.id) === eventId) || null;
+            const snapshotSvc = (purchase.packageSnapshot?._includedServices || []).find((s) => String(s.serviceId) === eventId);
+            const serviceDuration = sbSvc?.duration !== undefined
+                ? Number(sbSvc.duration)
+                : (snapshotSvc?.duration ?? null);
 
             const redemption = await createPackageRedemption({
                 purchaseId: purchase.id,
                 shop,
                 serviceId: eventId,
                 serviceName: updatedCredit.serviceName,
+                serviceDuration,
                 bookingId: bookingResult.id,
                 bookingCode: bookingResult.code,
                 bookingHash: bookingResult.hash,
@@ -879,9 +941,8 @@ function createPackagesRouter(rpcDeps) {
                 status: 'confirmed',
                 idempotencyKey: idempKey
             });
-            creditConsumed = false; // Persisted successfully!
+            creditConsumed = false;
 
-            // Fire appointment_booked & schedule appointment_date DataCX rules asynchronously-safe
             await scheduleEventsForAppointment(storeConfig, purchase, redemption, { dispatchImmediate: true }).catch((e) => {
                 console.warn('[Packages Redeem] Appointment automation warning:', e.message);
             });
@@ -893,6 +954,7 @@ function createPackagesRouter(rpcDeps) {
                 bookingId: bookingResult.id,
                 bookingCode: bookingResult.code,
                 serviceName: updatedCredit.serviceName,
+                serviceDuration,
                 providerName,
                 appointmentDate: date,
                 appointmentTime: time,
@@ -906,6 +968,14 @@ function createPackagesRouter(rpcDeps) {
                 await refundServiceCreditAtomic(consumedPurchaseId, consumedServiceId).catch(() => {});
             }
             console.error('[Packages Redeem] Error:', error.message);
+            if (isClientAuthRequiredRpcError(error)) {
+                return res.status(401).json({
+                    success: false,
+                    code: 'CLIENT_AUTH_REQUIRED',
+                    requireClientAuth: true,
+                    error: 'Please sign in with the email address that purchased this package to confirm your appointment.'
+                });
+            }
             return res.status(error.statusCode || 500).json({
                 success: false,
                 code: error.code || undefined,
@@ -914,7 +984,143 @@ function createPackagesRouter(rpcDeps) {
         }
     });
 
-    // 6. Persistent Cron Endpoint (Vercel Cron or external scheduler)
+    // 6. SimplyBook Booking Lifecycle Webhook Receiver (create / change / cancel)
+    async function handleSimplyBookWebhook(req, res) {
+        try {
+            const shop = normalizeShop(req.params.shop || req.query.shop || '');
+            if (!shop) {
+                return res.status(400).json({ success: false, error: 'Missing store shop parameter.' });
+            }
+            const storeConfig = await getStoreSettings(shop, { allowEnvFallback: false });
+            if (!storeConfig?.simplybookCompanyLogin) {
+                return res.status(404).json({ success: false, error: 'Store is not configured for SimplyBook.' });
+            }
+
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const bookingId = String(body.booking_id || body.id || '').trim();
+            const bookingHash = String(body.booking_hash || body.hash || '').trim();
+            const company = String(body.company || '').trim();
+            const notificationType = String(body.notification_type || body.type || '').trim().toLowerCase();
+
+            if (!bookingId || !notificationType) {
+                return res.status(400).json({ success: false, error: 'Missing booking_id or notification_type.' });
+            }
+            if (company && company.toLowerCase() !== storeConfig.simplybookCompanyLogin.toLowerCase()) {
+                return res.status(403).json({ success: false, error: 'SimplyBook company login mismatch.' });
+            }
+
+            // Fetch authoritative booking details from SimplyBook when hash + secret exist
+            let sbDetails = null;
+            if (bookingHash && storeConfig.simplybookApiSecret) {
+                try {
+                    const sign = crypto
+                        .createHash('md5')
+                        .update(String(bookingId) + String(bookingHash) + String(storeConfig.simplybookApiSecret))
+                        .digest('hex');
+                    sbDetails = await callSimplyBook(storeConfig, 'getBookingDetails', [bookingId, sign], true);
+                } catch {}
+            }
+
+            const startDt = String(sbDetails?.start_date_time || sbDetails?.start_date || body.start_date_time || '').trim();
+            const [parsedDate, parsedTime] = startDt.includes(' ')
+                ? [startDt.split(' ')[0], startDt.split(' ')[1]]
+                : [startDt.slice(0, 10) || null, null];
+
+            const existingRedemption = await findRedemptionByBookingId(shop, bookingId);
+            if (existingRedemption) {
+                const purchase = await getPackagePurchase(existingRedemption.purchaseId, shop);
+                if (!purchase) {
+                    return res.json({ received: true, handled: 'redemption_orphan' });
+                }
+
+                if (notificationType === 'change' || notificationType === 'reschedule') {
+                    const updated = await updatePackageRedemption(existingRedemption.id, {
+                        appointmentDate: parsedDate || existingRedemption.appointmentDate,
+                        appointmentTime: parsedTime || existingRedemption.appointmentTime,
+                        providerId: sbDetails?.unit_id ? String(sbDetails.unit_id) : existingRedemption.providerId,
+                        providerName: sbDetails?.unit_name || sbDetails?.unit || existingRedemption.providerName,
+                        status: 'confirmed'
+                    });
+                    await emitPackageLifecycleEvent(storeConfig, purchase, 'booking_rescheduled', {
+                        redemption: updated,
+                        dedupeSuffix: `rescheduled:${updated.id}:${updated.appointmentDate}:${updated.appointmentTime}`
+                    });
+                    return res.json({ received: true, handled: 'package_booking_rescheduled', bookingId });
+                }
+
+                if (notificationType === 'cancel' || notificationType === 'cancelled') {
+                    const wasActive = existingRedemption.status !== 'cancelled';
+                    const updated = await updatePackageRedemption(existingRedemption.id, { status: 'cancelled' });
+                    if (wasActive) {
+                        await refundServiceCreditAtomic(purchase.id, existingRedemption.serviceId);
+                    }
+                    const [credits, redemptions] = await Promise.all([
+                        getServiceCredits(purchase.id),
+                        listPackageRedemptions(purchase.id)
+                    ]);
+                    await emitPackageLifecycleEvent(storeConfig, purchase, 'booking_cancelled', {
+                        redemption: updated,
+                        credits,
+                        redemptions,
+                        dedupeSuffix: `cancelled:${updated.id}`
+                    });
+                    if (wasActive) {
+                        await emitPackageLifecycleEvent(storeConfig, purchase, 'package_credits_updated', {
+                            redemption: updated,
+                            credits,
+                            redemptions,
+                            dedupeSuffix: `credits:${updated.id}:refunded`
+                        });
+                    }
+                    return res.json({ received: true, handled: 'package_booking_cancelled', creditRefunded: wasActive, bookingId });
+                }
+
+                return res.json({ received: true, handled: 'package_noop', notificationType });
+            }
+
+            // Standalone consultation booking webhook
+            const triggerMap = {
+                create: 'booking_confirmed',
+                confirm: 'booking_confirmed',
+                change: 'booking_rescheduled',
+                reschedule: 'booking_rescheduled',
+                cancel: 'booking_cancelled',
+                cancelled: 'booking_cancelled'
+            };
+            const triggerRef = triggerMap[notificationType] || null;
+            if (triggerRef && sbDetails) {
+                const bookingInfo = {
+                    shop,
+                    bookingId,
+                    bookingCode: sbDetails.code || bookingId,
+                    serviceId: sbDetails.event_id ? String(sbDetails.event_id) : '',
+                    serviceName: sbDetails.event_name || sbDetails.event || '',
+                    serviceDuration: sbDetails.duration ? Number(sbDetails.duration) : null,
+                    providerId: sbDetails.unit_id ? String(sbDetails.unit_id) : '',
+                    providerName: sbDetails.unit_name || sbDetails.unit || '',
+                    appointmentDate: parsedDate,
+                    appointmentTime: parsedTime,
+                    status: notificationType === 'cancel' ? 'cancelled' : (notificationType === 'change' ? 'rescheduled' : 'confirmed'),
+                    customerName: sbDetails.client_name || sbDetails.client || '',
+                    customerEmail: sbDetails.client_email || '',
+                    customerPhone: sbDetails.client_phone || '',
+                    clientId: sbDetails.client_id ? String(sbDetails.client_id) : '',
+                    currency: storeConfig.currency || 'USD'
+                };
+                const result = await emitConsultationLifecycleEvent(storeConfig, bookingInfo, triggerRef);
+                return res.json({ received: true, handled: `consultation_${triggerRef}`, ...result });
+            }
+
+            return res.json({ received: true, handled: 'ignored', notificationType });
+        } catch (error) {
+            console.error('[SimplyBook Webhook] Error:', error.message);
+            return res.status(500).json({ success: false, error: error.message });
+        }
+    }
+
+    cronRouter.post('/webhook/simplybook/:shop', handleSimplyBookWebhook);
+
+    // 7. Persistent Cron Endpoint (Vercel Cron or external scheduler)
     async function handleCronRun(req, res) {
         const expectedSecret = (process.env.CRON_SECRET || '').trim();
         if (expectedSecret) {

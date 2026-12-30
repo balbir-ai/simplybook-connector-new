@@ -1,41 +1,70 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const { insertDatacxLog, getDatacxLog } = require('./packages.db');
-const { formatPackageDuration, buildDynamicBookingUrls } = require('./simplybook-packages.service');
+const {
+    formatPackageDuration,
+    resolveStorefrontOrigin,
+    buildDynamicBookingUrls
+} = require('./simplybook-packages.service');
 
 const DEFAULT_DATACX_ENDPOINT = 'https://cdp.d8a.cx/v1/track';
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * Available dynamic fields that can be selected in Admin UI property mappings
+ * Available dynamic fields selectable in the Admin UI property mapper
  * or interpolated with {{field_name}} syntax.
  */
 const AVAILABLE_DYNAMIC_FIELDS = [
+    // Customer
     { key: 'customer_name', label: 'Customer Name' },
     { key: 'customer_email', label: 'Customer Email' },
     { key: 'customer_phone', label: 'Customer Phone' },
     { key: 'client_id', label: 'SimplyBook Client ID' },
+    { key: 'shopify_customer_id', label: 'Shopify Customer ID' },
+    // Package
     { key: 'package_id', label: 'Package ID' },
     { key: 'package_instance_id', label: 'Package Instance ID' },
     { key: 'package_purchase_id', label: 'Connector Purchase ID' },
     { key: 'package_name', label: 'Package Name' },
     { key: 'package_duration', label: 'Package Duration' },
     { key: 'package_status', label: 'Package Status' },
+    { key: 'package_validity_status', label: 'Package Validity Status' },
     { key: 'purchase_date', label: 'Purchase Date' },
     { key: 'start_date', label: 'Start Date' },
     { key: 'expiry_date', label: 'Expiry Date' },
+    { key: 'remaining_validity_days', label: 'Remaining Validity (Days)' },
+    // Services & Credits
     { key: 'included_services', label: 'Included Services (Array)' },
+    { key: 'service_ids', label: 'Included Service IDs (Array)' },
+    { key: 'service_names', label: 'Included Service Names (Array)' },
+    { key: 'service_durations', label: 'Service Durations Map (Minutes)' },
+    { key: 'service_quantities', label: 'Service Quantities Map' },
+    { key: 'service_remaining_credits', label: 'Service Remaining Credits Map' },
     { key: 'total_credits', label: 'Total Credits' },
     { key: 'used_credits', label: 'Used Credits' },
     { key: 'remaining_credits', label: 'Remaining Credits' },
-    { key: 'service_booking_urls', label: 'All Dynamic Service Booking URLs' },
+    { key: 'service_booking_urls', label: 'All Dynamic Service Booking URLs (Map)' },
     { key: 'booking_url', label: 'Target / Primary Service Booking URL' },
+    { key: 'initial_consultation_booking_url', label: 'Initial Consultation Booking URL' },
+    { key: 'followup_consultation_booking_url', label: 'Follow-Up Consultation Booking URL' },
+    { key: 'initial_consultation_remaining_credits', label: 'Initial Consultation Remaining Credits' },
+    { key: 'followup_consultation_remaining_credits', label: 'Follow-Up Consultation Remaining Credits' },
+    // Appointments
     { key: 'appointment_id', label: 'Appointment Booking ID' },
     { key: 'appointment_code', label: 'Appointment Booking Code' },
     { key: 'appointment_service', label: 'Appointment Service Name' },
+    { key: 'appointment_service_id', label: 'Appointment Service ID' },
     { key: 'appointment_provider', label: 'Appointment Provider Name' },
+    { key: 'appointment_duration', label: 'Appointment Duration (Minutes)' },
     { key: 'appointment_date', label: 'Appointment Date' },
     { key: 'appointment_time', label: 'Appointment Time' },
+    { key: 'appointment_timezone', label: 'Appointment Timezone' },
     { key: 'appointment_status', label: 'Appointment Status' },
+    { key: 'upcoming_appointments', label: 'Upcoming Appointments (Array)' },
+    { key: 'appointment_history', label: 'Appointment History (Array)' },
+    { key: 'appointments_booked_count', label: 'Booked Appointments Count' },
+    { key: 'appointments_completed_count', label: 'Completed Appointments Count' },
+    // Payment & Coupon
     { key: 'coupon_applied', label: 'Coupon Applied (Boolean)' },
     { key: 'coupon_code', label: 'Coupon Code' },
     { key: 'coupon_title', label: 'Coupon Title' },
@@ -50,9 +79,15 @@ const AVAILABLE_DYNAMIC_FIELDS = [
     { key: 'payment_method', label: 'Payment Method' },
     { key: 'payment_status', label: 'Payment Status' },
     { key: 'transaction_id', label: 'Transaction ID' },
-    { key: 'program_day', label: 'Program Day' },
-    { key: 'event_timestamp', label: 'Event Timestamp (ISO)' },
+    // Program & Event
+    { key: 'program_day', label: 'Current Program Day' },
+    { key: 'configured_notification_days', label: 'Configured Notification Days' },
+    { key: 'scheduled_date', label: 'Scheduled Date' },
+    { key: 'event_timestamp', label: 'Actual Event Execution Timestamp (ISO)' },
+    { key: 'trigger_reference', label: 'Trigger Reference' },
+    { key: 'rule_scope', label: 'Rule Scope (package / consultation)' },
     { key: 'responsible_team', label: 'Responsible Team' },
+    { key: 'storefront_domain', label: 'Customer-Facing Storefront Domain' },
     { key: 'shop', label: 'Shopify Store Domain' }
 ];
 
@@ -60,9 +95,73 @@ function normalizeAuthHeader(rawAuth) {
     const val = String(rawAuth || '').trim();
     if (!val) return '';
     if (/^(basic|bearer)\s+/i.test(val)) return val;
-    // Allow merchants to paste either the full "Basic ..." header OR a raw write key
     const encoded = Buffer.from(`${val}:`, 'utf8').toString('base64');
     return `Basic ${encoded}`;
+}
+
+function getTodayIsoInTz(timezone) {
+    const now = new Date();
+    if (timezone) {
+        try {
+            const f = new Intl.DateTimeFormat('en-CA', {
+                timeZone: timezone,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+            }).format(now);
+            if (ISO_DATE_RE.test(f)) return f;
+        } catch {}
+    }
+    return now.toISOString().slice(0, 10);
+}
+
+function diffDaysIso(fromIso, toIso) {
+    if (!ISO_DATE_RE.test(String(fromIso || '')) || !ISO_DATE_RE.test(String(toIso || ''))) return null;
+    const a = Date.parse(`${fromIso}T00:00:00Z`);
+    const b = Date.parse(`${toIso}T00:00:00Z`);
+    if (Number.isNaN(a) || Number.isNaN(b)) return null;
+    return Math.round((b - a) / (24 * 60 * 60 * 1000));
+}
+
+function computeValidityInfo(purchase, todayIso) {
+    const status = String(purchase?.status || 'active').toLowerCase();
+    const startDate = purchase?.startDate || '';
+    const expiryDate = purchase?.expiryDate || '';
+
+    const rawRemaining = expiryDate ? diffDaysIso(todayIso, expiryDate) : null;
+    const remainingValidityDays = rawRemaining !== null ? Math.max(0, rawRemaining) : null;
+
+    let validityStatus = status;
+    if (status === 'cancelled' || status === 'refunded' || status === 'pending_payment') {
+        validityStatus = status;
+    } else if (expiryDate && todayIso > expiryDate) {
+        validityStatus = 'expired';
+    } else if (startDate && todayIso < startDate) {
+        validityStatus = 'upcoming';
+    } else {
+        validityStatus = 'active';
+    }
+
+    return { remainingValidityDays, validityStatus };
+}
+
+function formatAppointmentRecord(r, timezone, durationMap = {}) {
+    if (!r) return null;
+    const sid = r.serviceId ? String(r.serviceId) : null;
+    const dur = r.serviceDuration ?? (sid && durationMap[sid] ? durationMap[sid] : null);
+    return {
+        appointment_id: r.bookingId || r.id || null,
+        appointment_code: r.bookingCode || null,
+        service_id: sid,
+        service_name: r.serviceName || null,
+        provider_id: r.providerId || null,
+        provider_name: r.providerName || null,
+        duration: dur !== null && dur !== undefined ? Number(dur) : null,
+        date: r.appointmentDate || null,
+        time: r.appointmentTime || null,
+        timezone: timezone || 'UTC',
+        status: r.status || 'confirmed'
+    };
 }
 
 function buildContextValues({
@@ -70,58 +169,145 @@ function buildContextValues({
     purchase,
     credits = [],
     redemption = null,
+    redemptions = [],
     rule = null,
     programDay = null,
+    scheduledDate = null,
     timestamp = new Date().toISOString()
 }) {
+    const tz = purchase?.storeTimezone || 'UTC';
+    const todayIso = getTodayIsoInTz(tz);
+    const { remainingValidityDays, validityStatus } = computeValidityInfo(purchase, todayIso);
+
     const totalCredits = credits.reduce((s, c) => s + Number(c.totalQty || 0), 0);
     const usedCredits = credits.reduce((s, c) => s + Number(c.usedQty || 0), 0);
     const remainingCredits = Math.max(0, totalCredits - usedCredits);
 
     const includeUrls = rule ? rule.includeBookingUrls !== false : true;
-    const urls = includeUrls ? buildDynamicBookingUrls(storeConfig, purchase, credits) : { byServiceId: {}, list: [], primaryUrl: '' };
+    const urls = includeUrls
+        ? buildDynamicBookingUrls(storeConfig, purchase, credits)
+        : { storefrontOrigin: resolveStorefrontOrigin(storeConfig, purchase?.shop), byServiceId: {}, list: [], primaryUrl: '', initialUrl: '', followupUrl: '' };
 
-    const targetServiceId = rule?.serviceId ? String(rule.serviceId) : (redemption?.serviceId ? String(redemption.serviceId) : null);
+    const snapshotServices = Array.isArray(purchase?.packageSnapshot?._includedServices)
+        ? purchase.packageSnapshot._includedServices
+        : [];
+    const durationBySvcId = {};
+    for (const s of snapshotServices) {
+        if (s?.serviceId && s?.duration) {
+            durationBySvcId[String(s.serviceId)] = Number(s.duration);
+        }
+    }
+
+    const targetServiceId = rule?.serviceId
+        ? String(rule.serviceId)
+        : (redemption?.serviceId ? String(redemption.serviceId) : null);
     const primaryBookingUrl = (targetServiceId && urls.byServiceId[targetServiceId]) || urls.primaryUrl || '';
 
-    const includedServices = credits.map((c) => ({
-        service_id: String(c.serviceId),
-        service_name: c.serviceName,
-        total_credits: c.totalQty,
-        used_credits: c.usedQty,
-        remaining_credits: c.remainingQty,
-        ...(includeUrls && urls.byServiceId[c.serviceId] ? { booking_url: urls.byServiceId[c.serviceId] } : {})
-    }));
+    const includedServices = credits.map((c) => {
+        const sid = String(c.serviceId);
+        const dur = c.serviceDuration ?? durationBySvcId[sid] ?? null;
+        return {
+            service_id: sid,
+            service_name: c.serviceName,
+            service_duration: dur !== null ? Number(dur) : null,
+            total_credits: c.totalQty,
+            used_credits: c.usedQty,
+            remaining_credits: c.remainingQty,
+            ...(includeUrls && urls.byServiceId[sid] ? { booking_url: urls.byServiceId[sid] } : {})
+        };
+    });
+
+    const serviceIds = includedServices.map((s) => s.service_id);
+    const serviceNames = includedServices.map((s) => s.service_name);
+    const serviceDurations = Object.fromEntries(includedServices.map((s) => [s.service_id, s.service_duration]));
+    const serviceQuantities = Object.fromEntries(includedServices.map((s) => [s.service_id, s.total_credits]));
+    const serviceRemainingCredits = Object.fromEntries(includedServices.map((s) => [s.service_id, s.remaining_credits]));
+
+    const initialCredit = includedServices.find((s) => !/follow/i.test(s.service_name)) || includedServices[0] || null;
+    const followupCredit = includedServices.find((s) => /follow/i.test(s.service_name)) || (includedServices.length > 1 ? includedServices[1] : null);
+
+    // Build flat numbered URL properties (service_1_booking_url, service_2_booking_url, ...) for any future services
+    const indexedUrlProps = {};
+    includedServices.forEach((s, i) => {
+        if (s.booking_url) {
+            indexedUrlProps[`service_${i + 1}_booking_url`] = s.booking_url;
+        }
+    });
+
+    // Live appointment history & upcoming appointments (never fabricated)
+    const allRedemptions = Array.isArray(redemptions) && redemptions.length
+        ? redemptions
+        : (redemption ? [redemption] : []);
+    const history = allRedemptions.map((r) => formatAppointmentRecord(r, tz, durationBySvcId)).filter(Boolean);
+    const upcoming = history.filter((a) => a.status === 'confirmed' && a.date && a.date >= todayIso);
+    const completedCount = history.filter((a) => a.status === 'completed').length;
+    const bookedCount = history.filter((a) => a.status === 'confirmed' || a.status === 'completed').length;
+
+    const focusAppt = redemption
+        ? formatAppointmentRecord(redemption, tz, durationBySvcId)
+        : (upcoming[0] || history[0] || null);
 
     const durationLabel = formatPackageDuration(purchase.packageDuration, purchase.packageDurationType) || '';
+    const computedProgramDay = programDay !== null && programDay !== undefined
+        ? Number(programDay)
+        : (purchase.startDate ? diffDaysIso(purchase.startDate, todayIso) : null);
 
     return {
+        // Customer
         customer_name: purchase.customerName || '',
         customer_email: purchase.customerEmail || '',
         customer_phone: purchase.customerPhone || '',
         client_id: purchase.simplybookClientId || '',
+        shopify_customer_id: purchase.shopifyCustomerId || '',
+
+        // Package
         package_id: String(purchase.packageId || ''),
         package_instance_id: purchase.simplybookInstanceId || purchase.id,
         package_purchase_id: purchase.id,
         package_name: purchase.packageName || '',
         package_duration: durationLabel,
         package_status: purchase.status || 'active',
+        package_validity_status: validityStatus,
         purchase_date: purchase.purchaseDate || '',
         start_date: purchase.startDate || '',
         expiry_date: purchase.expiryDate || '',
+        remaining_validity_days: remainingValidityDays,
+
+        // Services & Credits
         included_services: includedServices,
+        service_ids: serviceIds,
+        service_names: serviceNames,
+        service_durations: serviceDurations,
+        service_quantities: serviceQuantities,
+        service_remaining_credits: serviceRemainingCredits,
         total_credits: totalCredits,
         used_credits: usedCredits,
         remaining_credits: remainingCredits,
         service_booking_urls: includeUrls ? urls.byServiceId : {},
         booking_url: includeUrls ? primaryBookingUrl : '',
-        appointment_id: redemption?.bookingId || null,
-        appointment_code: redemption?.bookingCode || null,
-        appointment_service: redemption?.serviceName || null,
-        appointment_provider: redemption?.providerName || null,
-        appointment_date: redemption?.appointmentDate || null,
-        appointment_time: redemption?.appointmentTime || null,
-        appointment_status: redemption?.status || null,
+        initial_consultation_booking_url: includeUrls ? (initialCredit?.booking_url || '') : '',
+        followup_consultation_booking_url: includeUrls ? (followupCredit?.booking_url || '') : '',
+        initial_consultation_remaining_credits: initialCredit ? initialCredit.remaining_credits : 0,
+        followup_consultation_remaining_credits: followupCredit ? followupCredit.remaining_credits : 0,
+        ...indexedUrlProps,
+
+        // Appointments (live state — never conflated with scheduled notification days)
+        appointment_id: focusAppt?.appointment_id || null,
+        appointment_code: focusAppt?.appointment_code || null,
+        appointment_service: focusAppt?.service_name || null,
+        appointment_service_id: focusAppt?.service_id || null,
+        appointment_provider: focusAppt?.provider_name || null,
+        appointment_duration: focusAppt?.duration ?? null,
+        appointment_date: focusAppt?.date || null,
+        appointment_time: focusAppt?.time || null,
+        appointment_timezone: focusAppt ? tz : tz,
+        appointment_status: focusAppt?.status || null,
+        upcoming_appointments: upcoming,
+        appointment_history: history,
+        appointments_booked_count: bookedCount,
+        appointments_completed_count: completedCount,
+
+        // Payment & Coupon
         coupon_applied: Boolean(purchase.couponApplied),
         coupon_code: purchase.couponCode || '',
         coupon_title: purchase.couponTitle || '',
@@ -136,16 +322,22 @@ function buildContextValues({
         payment_method: purchase.paymentMethod || '',
         payment_status: purchase.paymentStatus || '',
         transaction_id: purchase.transactionId || '',
-        program_day: programDay !== null && programDay !== undefined ? Number(programDay) : null,
+
+        // Program & Event
+        program_day: computedProgramDay,
+        configured_notification_days: Array.isArray(rule?.dayOffsets) ? rule.dayOffsets : [],
+        scheduled_date: scheduledDate || todayIso,
         event_timestamp: timestamp,
+        trigger_reference: rule?.triggerReference || '',
+        rule_scope: rule?.ruleScope || 'package',
         responsible_team: rule?.responsibleTeam || '',
+        storefront_domain: urls.storefrontOrigin || '',
         shop: storeConfig?.shop || purchase.shop || ''
     };
 }
 
 function resolveMappedValue(mapping, ctx) {
     if (mapping.mode === 'static') {
-        // Also support {{token}} interpolation inside static strings
         return String(mapping.value || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k) => {
             const v = ctx[k];
             return v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
@@ -159,8 +351,7 @@ function resolveMappedValue(mapping, ctx) {
 }
 
 /**
- * Builds the exact DataCX /v1/track payload matching the user's supplied form_submitted
- * reference and Brevo event property structure (event name + flat individual properties).
+ * Builds the exact DataCX /v1/track payload (preserving the verified working format).
  */
 function buildDatacxTrackPayload({
     eventName,
@@ -168,8 +359,10 @@ function buildDatacxTrackPayload({
     purchase,
     credits = [],
     redemption = null,
+    redemptions = [],
     rule = null,
     programDay = null,
+    scheduledDate = null,
     isTest = false,
     messageId = null
 }) {
@@ -179,13 +372,13 @@ function buildDatacxTrackPayload({
         purchase,
         credits,
         redemption,
+        redemptions,
         rule,
         programDay,
+        scheduledDate,
         timestamp: now
     });
 
-    // Base properties include all validated package/customer/transaction fields;
-    // rule.propertyMappings can add, rename, or override any keys dynamically.
     let properties = { ...ctx };
     if (rule && Array.isArray(rule.propertyMappings) && rule.propertyMappings.length > 0) {
         const customProps = {};
@@ -216,7 +409,8 @@ function buildDatacxTrackPayload({
                 name: ctx.customer_name,
                 email: ctx.customer_email,
                 phone: ctx.customer_phone,
-                client_id: ctx.client_id
+                client_id: ctx.client_id,
+                shopify_customer_id: ctx.shopify_customer_id
             },
             timezone: purchase.storeTimezone || 'UTC',
             source: 'simplybook_connector_backend',
@@ -229,6 +423,103 @@ function buildDatacxTrackPayload({
         integrations: {
             All: true
         },
+        sentAt: now
+    };
+}
+
+/**
+ * Builds a DataCX /v1/track payload for standalone consultation lifecycle events
+ * (booking_confirmed, booking_rescheduled, booking_cancelled, booking_completed).
+ */
+function buildConsultationDatacxPayload({
+    eventName,
+    storeConfig,
+    booking = {},
+    rule = null,
+    isTest = false,
+    messageId = null
+}) {
+    const now = new Date().toISOString();
+    const tz = booking.timezone || 'UTC';
+    const shop = storeConfig?.shop || booking.shop || '';
+    const storefrontOrigin = resolveStorefrontOrigin(storeConfig, shop);
+
+    const ctx = {
+        customer_name: booking.customerName || '',
+        customer_email: String(booking.customerEmail || '').trim().toLowerCase(),
+        customer_phone: booking.customerPhone || '',
+        client_id: booking.clientId ? String(booking.clientId) : '',
+        shopify_customer_id: booking.shopifyCustomerId ? String(booking.shopifyCustomerId) : '',
+
+        appointment_id: booking.bookingId ? String(booking.bookingId) : null,
+        appointment_code: booking.bookingCode ? String(booking.bookingCode) : null,
+        appointment_service: booking.serviceName || null,
+        appointment_service_id: booking.serviceId ? String(booking.serviceId) : null,
+        appointment_provider: booking.providerName || null,
+        appointment_duration: booking.serviceDuration ? Number(booking.serviceDuration) : null,
+        appointment_date: booking.date || null,
+        appointment_time: booking.time || null,
+        appointment_timezone: tz,
+        appointment_status: booking.status || 'confirmed',
+
+        original_price: Number(booking.originalPrice ?? 0),
+        tax: Number(booking.taxAmount ?? 0),
+        discount_amount: Number(booking.discountAmount ?? 0),
+        final_amount: Number(booking.finalAmount ?? 0),
+        paid_amount: Number(booking.paidAmount ?? 0),
+        currency: booking.currency || storeConfig?.currency || 'USD',
+        coupon_applied: Boolean(booking.couponCode),
+        coupon_code: booking.couponCode || '',
+        payment_method: booking.paymentMethod || '',
+        payment_status: booking.paymentStatus || '',
+        transaction_id: booking.transactionId || '',
+
+        trigger_reference: rule?.triggerReference || eventName,
+        rule_scope: 'consultation',
+        responsible_team: rule?.responsibleTeam || '',
+        event_timestamp: now,
+        storefront_domain: storefrontOrigin,
+        shop
+    };
+
+    let properties = { ...ctx };
+    if (rule && Array.isArray(rule.propertyMappings) && rule.propertyMappings.length > 0) {
+        for (const m of rule.propertyMappings) {
+            if (!m || !m.key) continue;
+            properties[m.key] = resolveMappedValue(m, ctx);
+        }
+    }
+    if (isTest) properties.is_test_event = true;
+
+    const userId = ctx.customer_email || ctx.customer_phone || ctx.client_id || null;
+    const anonSeed = `${shop}:${ctx.customer_email || ctx.appointment_id || 'consult'}`;
+    const anonymousId = `sb-con-${crypto.createHash('sha256').update(anonSeed).digest('hex').slice(0, 24)}`;
+    const msgId = messageId || (typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `sb-dcx-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
+
+    return {
+        event: String(eventName || rule?.eventName || 'consultation_event').trim(),
+        type: 'track',
+        channel: 'server',
+        properties,
+        context: {
+            traits: {
+                name: ctx.customer_name,
+                email: ctx.customer_email,
+                phone: ctx.customer_phone,
+                client_id: ctx.client_id,
+                shopify_customer_id: ctx.shopify_customer_id
+            },
+            timezone: tz,
+            source: 'simplybook_connector_backend',
+            shop
+        },
+        originalTimestamp: now,
+        messageId: msgId,
+        userId,
+        anonymousId,
+        integrations: { All: true },
         sentAt: now
     };
 }
@@ -343,9 +634,6 @@ async function sendDatacxEvent({
     }
 }
 
-/**
- * Safely retries a failed delivery log entry with an updated sentAt timestamp.
- */
 async function retryDatacxDeliveryLog(storeConfig, logId) {
     const existing = await getDatacxLog(logId, storeConfig.shop);
     if (!existing) {
@@ -379,6 +667,7 @@ module.exports = {
     normalizeAuthHeader,
     buildContextValues,
     buildDatacxTrackPayload,
+    buildConsultationDatacxPayload,
     sendDatacxEvent,
     retryDatacxDeliveryLog
 };
