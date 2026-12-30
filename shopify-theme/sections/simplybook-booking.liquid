@@ -1,0 +1,2805 @@
+{% comment %}
+  SimplyBook Booking Appointment Section (Standalone, Multi-Store Reusable)
+  - Follows booking-appointment-phase2.liquid visual design & 3-step UX:
+    Step 1: Provider Selection + Calendar (SimplyBook-driven availability, aligned weekdays,
+            clear selected date highlight) + Time Slots
+    Step 2: Balanced Registration Form with persistent labels (including Date fields) &
+            dynamic SimplyBook intake fields + Master Terms checkbox (when configured)
+    Step 3: Single Unified Payment & Confirmation card (standard payment flow; blocks
+            booking submission until Stripe or PayPal is configured in App Settings)
+  - Communicates exclusively via Shopify App Proxy (/apps/booking/*)
+{% endcomment %}
+
+{%- assign sid = section.id -%}
+{%- assign proxy_base = section.settings.proxy_base_path | default: '/apps/booking' | strip -%}
+{%- assign back_url = section.settings.back_page_url | default: '' | strip -%}
+{%- assign prefill_name = '' -%}
+{%- assign prefill_email = '' -%}
+{%- assign prefill_phone = '' -%}
+{%- if customer -%}
+  {%- assign prefill_name = customer.name | default: '' -%}
+  {%- assign prefill_email = customer.email | default: '' -%}
+  {%- assign prefill_phone = customer.phone | default: '' -%}
+{%- endif -%}
+
+<style>
+  #sb-book-{{ sid }} {
+    min-height: 75vh;
+    padding: var(--sbb-pad-top, 40px) 20px var(--sbb-pad-bottom, 52px);
+    background: var(--sbb-page-bg, #ffffff);
+    font-family: inherit;
+    color: var(--sbb-primary, #423430);
+  }
+  #sb-book-{{ sid }} * {
+    box-sizing: border-box;
+  }
+  #sb-book-{{ sid }} [hidden] {
+    display: none !important;
+  }
+  #sb-book-{{ sid }} .sbb-container {
+    max-width: 1100px;
+    margin: 0 auto;
+    background: var(--sbb-bg, #FEF8F1);
+    border-radius: 40px;
+    padding: 34px 38px 46px;
+  }
+  #sb-book-{{ sid }} .sbb-header-btn {
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    margin: 0 0 8px;
+    min-width: 0;
+    min-height: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--sbb-primary, #423430);
+    cursor: pointer;
+  }
+  #sb-book-{{ sid }} .sbb-header-btn:hover {
+    background: rgba(66, 52, 48, 0.06);
+  }
+  #sb-book-{{ sid }} .sbb-header {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 26px;
+    padding: 0 70px;
+  }
+  #sb-book-{{ sid }} .sbb-logo img {
+    width: 76px;
+    height: 72px;
+    object-fit: contain;
+    display: block;
+  }
+  #sb-book-{{ sid }} .sbb-header h1 {
+    font-size: clamp(26px, 3.5vw, 40px);
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+    margin: 0 0 4px;
+    line-height: 1.18;
+    letter-spacing: 0;
+  }
+  #sb-book-{{ sid }} .sbb-header p {
+    font-size: 17px;
+    color: var(--sbb-muted, #93817B);
+    margin: 0;
+  }
+
+  #sb-book-{{ sid }} .sbb-alert {
+    margin: 0 70px 20px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  #sb-book-{{ sid }} .sbb-alert--err { background: #fbeae5; border: 1px solid #e6b4a8; color: #9e2412; }
+  #sb-book-{{ sid }} .sbb-alert--warn { background: #fff6e6; border: 1px solid #e5c389; color: #7a5214; }
+  #sb-book-{{ sid }} .sbb-alert--ok { background: #e8f4e2; border: 1px solid #a8d297; color: #225c1c; }
+
+  #sb-book-{{ sid }} .sbb-service-bar,
+  #sb-book-{{ sid }} .sbb-service-picker,
+  #sb-book-{{ sid }} .sbb-provider-wrap {
+    margin: 0 70px 22px;
+  }
+  #sb-book-{{ sid }} .sbb-service-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #ffffff;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    border-radius: 16px;
+    padding: 12px 18px;
+  }
+  #sb-book-{{ sid }} .sbb-service-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  #sb-book-{{ sid }} .sbb-service-thumb {
+    width: 56px;
+    height: 44px;
+    border-radius: 10px;
+    object-fit: cover;
+    background: #f2e4d3;
+  }
+  #sb-book-{{ sid }} .sbb-service-name {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+  }
+  #sb-book-{{ sid }} .sbb-service-meta {
+    font-size: 13.5px;
+    color: var(--sbb-muted, #93817B);
+    margin-top: 2px;
+  }
+  #sb-book-{{ sid }} .sbb-service-price {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+    background: var(--sbb-input-bg, #FAEAD7);
+    padding: 7px 14px;
+    border-radius: 10px;
+  }
+
+  #sb-book-{{ sid }} .sbb-provider-label {
+    display: block;
+    margin-bottom: 8px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+  }
+  #sb-book-{{ sid }} .sbb-provider-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  #sb-book-{{ sid }} .sbb-provider-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 15px;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    background: #ffffff;
+    border: 1.5px solid var(--sbb-input-border, #D3A670);
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--sbb-primary, #423430);
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  #sb-book-{{ sid }} .sbb-provider-chip.selected {
+    background: var(--sbb-input-bg, #FAEAD7);
+    border-color: var(--sbb-accent, #b68448);
+    box-shadow: 0 0 0 1px var(--sbb-accent, #b68448);
+  }
+  #sb-book-{{ sid }} .sbb-provider-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    object-fit: cover;
+    background: #e9d6be;
+    color: #423430;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  #sb-book-{{ sid }} .sbb-step { display: none; }
+  #sb-book-{{ sid }} .sbb-step.active { display: block; }
+
+  /* Step 1: Calendar & Time Slots */
+  #sb-book-{{ sid }} .sbb-calendar-container {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+    margin-bottom: 24px;
+    padding: 0 70px;
+  }
+  #sb-book-{{ sid }} .sbb-calendar-section {
+    background: var(--sbb-input-bg, #FAEAD7);
+    padding: 28px 24px;
+    border-radius: 20px;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+  }
+  #sb-book-{{ sid }} .sbb-timeslots-section {
+    background: var(--sbb-bg, #FEF8F1);
+    padding: 28px 26px;
+    border-radius: 20px;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 340px;
+  }
+  #sb-book-{{ sid }} .sbb-cal-header,
+  #sb-book-{{ sid }} .sbb-slots-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  #sb-book-{{ sid }} .sbb-cal-header h4,
+  #sb-book-{{ sid }} .sbb-slots-header h4 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+    letter-spacing: 0;
+  }
+  #sb-book-{{ sid }} .sbb-month-nav-group {
+    display: flex;
+    gap: 8px;
+  }
+  #sb-book-{{ sid }} button.sbb-month-nav {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    background: var(--sbb-accent, #b68448);
+    border: none;
+    cursor: pointer;
+    color: #ffffff;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 0.15s ease, filter 0.15s ease;
+  }
+  #sb-book-{{ sid }} button.sbb-month-nav:hover:not(:disabled) { filter: brightness(0.92); }
+  #sb-book-{{ sid }} button.sbb-month-nav:disabled { opacity: 0.35; cursor: not-allowed; }
+
+  #sb-book-{{ sid }} .sbb-weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 12px;
+    text-align: center;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--sbb-accent, #b68448);
+    border-bottom: 1px solid rgba(182, 132, 72, 0.3);
+    padding-bottom: 10px;
+  }
+  #sb-book-{{ sid }} .sbb-weekdays > div {
+    text-align: center;
+    line-height: 1.2;
+  }
+  #sb-book-{{ sid }} .sbb-cal-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 6px;
+    justify-items: center;
+    align-items: center;
+  }
+  #sb-book-{{ sid }} .sbb-day-spacer {
+    width: 38px;
+    height: 38px;
+  }
+  #sb-book-{{ sid }} button.sbb-day {
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    line-height: 1;
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1.5px solid transparent;
+    background: transparent;
+    color: var(--sbb-primary, #423430);
+    transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+  }
+  #sb-book-{{ sid }} button.sbb-day.is-available {
+    background: rgba(255, 255, 255, 0.45);
+    border-color: rgba(182, 132, 72, 0.38);
+  }
+  #sb-book-{{ sid }} button.sbb-day:not(:disabled):hover {
+    background: var(--sbb-accent, #b68448);
+    border-color: var(--sbb-accent, #b68448);
+    color: #ffffff;
+  }
+  #sb-book-{{ sid }} button.sbb-day:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: var(--sbb-disabled, #c5bcb4);
+    font-weight: 400;
+    cursor: not-allowed;
+  }
+  #sb-book-{{ sid }} button.sbb-day.selected,
+  #sb-book-{{ sid }} button.sbb-day.selected:hover {
+    background: var(--sbb-accent, #b68448) !important;
+    border-color: var(--sbb-accent, #b68448) !important;
+    color: #ffffff !important;
+    font-weight: 700;
+    box-shadow: 0 3px 10px rgba(182, 132, 72, 0.35);
+  }
+
+  #sb-book-{{ sid }} .sbb-date-display {
+    font-size: 14.5px;
+    font-weight: 500;
+    color: var(--sbb-accent, #b68448);
+    text-align: right;
+  }
+  #sb-book-{{ sid }} .sbb-tz-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--sbb-muted, #93817B);
+    background: rgba(182, 132, 72, 0.1);
+    border: 1px solid rgba(211, 166, 112, 0.45);
+    border-radius: 8px;
+    padding: 6px 10px;
+    margin-bottom: 14px;
+  }
+  #sb-book-{{ sid }} .sbb-tz-bar strong {
+    color: var(--sbb-primary, #423430);
+    font-weight: 600;
+  }
+  #sb-book-{{ sid }} .sbb-slots-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 20px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+  #sb-book-{{ sid }} .sbb-empty-state {
+    grid-column: 1 / -1;
+    margin: 0;
+    color: var(--sbb-muted, #93817B);
+    font-size: 15px;
+    line-height: 1.5;
+  }
+  #sb-book-{{ sid }} button.sbb-slot {
+    padding: 10px 6px;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    background: var(--sbb-input-bg, #FAEAD7);
+    color: var(--sbb-primary, #423430);
+    border-radius: 8px;
+    text-align: center;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  #sb-book-{{ sid }} button.sbb-slot:hover {
+    border-color: var(--sbb-accent, #b68448);
+    background: #ffffff;
+  }
+  #sb-book-{{ sid }} button.sbb-slot.selected {
+    background: var(--sbb-accent, #b68448) !important;
+    color: #ffffff !important;
+    border-color: var(--sbb-accent, #b68448) !important;
+  }
+  #sb-book-{{ sid }} .sbb-legend {
+    display: flex;
+    gap: 18px;
+    font-size: 11px;
+    color: var(--sbb-primary, #423430);
+    padding-top: 12px;
+  }
+  #sb-book-{{ sid }} .sbb-legend-item {
+    display: grid;
+    gap: 6px;
+  }
+  #sb-book-{{ sid }} .sbb-legend-box {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    display: inline-block;
+  }
+  #sb-book-{{ sid }} .sbb-legend-box.unavailable {
+    background: #fff5ea;
+    border: 1px solid #F2E3D2;
+    position: relative;
+  }
+  #sb-book-{{ sid }} .sbb-legend-box.unavailable::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(-45deg, transparent 48%, #F2E3D2 48%, #F2E3D2 52%, transparent 52%);
+  }
+  #sb-book-{{ sid }} .sbb-legend-box.available {
+    background: var(--sbb-input-bg, #FAEAD7);
+    border: 1px solid var(--sbb-input-border, #D3A670);
+  }
+  #sb-book-{{ sid }} .sbb-legend-box.selected {
+    background: var(--sbb-accent, #b68448);
+  }
+
+  /* Step 2: Balanced Registration Form (Adapts cleanly with or without Terms panel) */
+  #sb-book-{{ sid }} .sbb-step2-shell {
+    padding: 0 70px;
+  }
+  #sb-book-{{ sid }} .sbb-step2-layout {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 28px;
+    align-items: start;
+  }
+  #sb-book-{{ sid }} .sbb-step2-layout.has-terms {
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 36px;
+  }
+  #sb-book-{{ sid }} .sbb-form-card {
+    background: #ffffff;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    border-radius: 20px;
+    padding: 26px 28px;
+  }
+  #sb-book-{{ sid }} .sbb-form-section-title {
+    margin: 0 0 18px;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+    padding-bottom: 10px;
+    border-bottom: 1px solid #efe3d5;
+  }
+  #sb-book-{{ sid }} .sbb-fields-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 20px;
+  }
+  #sb-book-{{ sid }} .sbb-step2-layout.has-terms .sbb-fields-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  #sb-book-{{ sid }} .sbb-form-group {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+  }
+  #sb-book-{{ sid }} .sbb-form-group.is-full {
+    grid-column: 1 / -1;
+  }
+  #sb-book-{{ sid }} .sbb-field-label {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--sbb-primary, #423430);
+    margin: 0 0 6px;
+    line-height: 1.3;
+  }
+  #sb-book-{{ sid }} .sbb-req {
+    color: #c9341d;
+    margin-left: 2px;
+  }
+  #sb-book-{{ sid }} .sbb-opt {
+    color: var(--sbb-muted, #93817B);
+    font-weight: 400;
+    font-size: 12px;
+    margin-left: 4px;
+  }
+  #sb-book-{{ sid }} .sbb-styled-input {
+    width: 100%;
+    padding: 12px 14px;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    background-color: var(--sbb-input-bg, #FAEAD7);
+    border-radius: 10px;
+    font-size: 14.5px;
+    font-family: inherit;
+    color: var(--sbb-primary, #423430);
+    transition: border-color 0.2s ease, background-color 0.2s ease;
+  }
+  #sb-book-{{ sid }} .sbb-styled-input:focus {
+    outline: none;
+    border-color: var(--sbb-accent, #b68448);
+    background-color: #ffffff;
+    box-shadow: 0 0 0 3px rgba(182, 132, 72, 0.14);
+  }
+  #sb-book-{{ sid }} .sbb-styled-input::placeholder {
+    color: var(--sbb-muted, #93817B);
+  }
+  #sb-book-{{ sid }} .sbb-styled-input:-webkit-autofill,
+  #sb-book-{{ sid }} .sbb-styled-input:-webkit-autofill:hover,
+  #sb-book-{{ sid }} .sbb-styled-input:-webkit-autofill:focus {
+    -webkit-box-shadow: 0 0 0 1000px var(--sbb-input-bg, #FAEAD7) inset !important;
+    -webkit-text-fill-color: var(--sbb-primary, #423430) !important;
+  }
+  #sb-book-{{ sid }} .sbb-radio-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    padding: 6px 0;
+  }
+  #sb-book-{{ sid }} .sbb-radio-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 14px;
+    color: var(--sbb-primary, #423430);
+    cursor: pointer;
+  }
+  #sb-book-{{ sid }} .sbb-radio-label input {
+    accent-color: var(--sbb-accent, #b68448);
+    width: 16px;
+    height: 16px;
+    margin: 0;
+  }
+  #sb-book-{{ sid }} .sbb-error-border {
+    border-color: #dc3545 !important;
+    border-width: 2px !important;
+    background-color: #fff8f8 !important;
+  }
+  #sb-book-{{ sid }} .sbb-field-err {
+    color: #dc3545;
+    font-size: 12px;
+    margin-top: 4px;
+    font-weight: 500;
+  }
+  #sb-book-{{ sid }} .sbb-terms-card {
+    background: var(--sbb-input-bg, #FAEAD7);
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    border-radius: 20px;
+    padding: 24px;
+  }
+  #sb-book-{{ sid }} .sbb-master-checkbox-label {
+    display: grid;
+    grid-template-columns: 24px 1fr;
+    gap: 12px;
+    align-items: start;
+    margin-bottom: 14px;
+    cursor: pointer;
+  }
+  #sb-book-{{ sid }} .sbb-master-checkbox-label input { display: none; }
+  #sb-book-{{ sid }} .sbb-custom-cb {
+    width: 22px;
+    height: 22px;
+    border: 1.5px solid var(--sbb-accent, #b68448);
+    border-radius: 6px;
+    position: relative;
+    margin-top: 2px;
+    background: #ffffff;
+  }
+  #sb-book-{{ sid }} .sbb-master-checkbox-label input:checked + .sbb-custom-cb {
+    background: var(--sbb-accent, #b68448);
+  }
+  #sb-book-{{ sid }} .sbb-master-checkbox-label input:checked + .sbb-custom-cb::after {
+    content: '';
+    position: absolute;
+    left: 7px;
+    top: 3px;
+    width: 5px;
+    height: 10px;
+    border: solid #ffffff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+  }
+  #sb-book-{{ sid }} .sbb-terms-title {
+    font-size: 16.5px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+    line-height: 1.3;
+  }
+  #sb-book-{{ sid }} .sbb-terms-points {
+    list-style: disc;
+    margin: 0 0 0 22px;
+    padding: 0;
+    color: #5D4A44;
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+  #sb-book-{{ sid }} .sbb-terms-points li {
+    margin-bottom: 8px;
+  }
+  #sb-book-{{ sid }} .sbb-step2-footer {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 24px;
+  }
+
+  /* Step 3: Unified Payment & Confirmation Card */
+  #sb-book-{{ sid }} .sbb-pay-wrapper {
+    max-width: 950px;
+    margin: 0 auto;
+    padding: 0 20px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-card {
+    background: var(--sbb-input-bg, #FAEAD7);
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    border-radius: 24px;
+    padding: 32px 36px;
+    display: flex;
+    align-items: stretch;
+    gap: 36px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-left {
+    flex: 1.08;
+    display: flex;
+    flex-direction: column;
+  }
+  #sb-book-{{ sid }} .sbb-pay-right {
+    flex: 0.92;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 18px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-divider {
+    width: 1px;
+    background: var(--sbb-input-border, #D3A670);
+    opacity: 0.6;
+    margin-top: 52px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-head {
+    border-bottom: 1px solid var(--sbb-input-border, #D3A670);
+    margin-bottom: 18px;
+    padding-bottom: 12px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-head h3 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--sbb-primary, #423430);
+  }
+  #sb-book-{{ sid }} .sbb-summary-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  #sb-book-{{ sid }} .sbb-summary-line {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 15px;
+  }
+  #sb-book-{{ sid }} .sbb-summary-label { color: var(--sbb-muted, #93817B); }
+  #sb-book-{{ sid }} .sbb-summary-val { color: var(--sbb-primary, #423430); font-weight: 600; text-align: right; }
+
+  #sb-book-{{ sid }} .sbb-promo-label {
+    display: block;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--sbb-primary, #423430);
+    margin-bottom: 8px;
+  }
+  #sb-book-{{ sid }} .sbb-promo-group {
+    display: flex;
+    height: 44px;
+  }
+  #sb-book-{{ sid }} .sbb-promo-input {
+    flex: 1;
+    background: #ffffff;
+    border: 1px solid var(--sbb-input-border, #D3A670);
+    border-right: none;
+    border-radius: 10px 0 0 10px;
+    padding: 0 12px;
+    font-size: 14px;
+    color: var(--sbb-primary, #423430);
+    outline: none;
+  }
+  #sb-book-{{ sid }} button.sbb-promo-btn {
+    background: var(--sbb-accent, #b68448);
+    color: #ffffff;
+    border: 1px solid var(--sbb-accent, #b68448);
+    border-radius: 0 10px 10px 0;
+    padding: 0 16px;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #sb-book-{{ sid }} .sbb-promo-msg {
+    margin-top: 6px;
+    font-size: 13px;
+  }
+  #sb-book-{{ sid }} .sbb-pay-method-heading {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--sbb-primary, #423430);
+    margin: 0 0 8px;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-cards.is-single {
+    grid-template-columns: minmax(0, 220px);
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    cursor: pointer;
+    user-select: none;
+    margin: 0;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card input[type="radio"] {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    pointer-events: none;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-box {
+    position: relative;
+    width: 100%;
+    min-height: 92px;
+    background: #ffffff;
+    border: 1.5px solid var(--sbb-input-border, #D3A670);
+    border-radius: 14px;
+    padding: 16px 10px 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card:hover .sbb-gateway-box {
+    border-color: var(--sbb-accent, #b68448);
+    transform: translateY(-1px);
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card input:focus-visible + .sbb-gateway-box {
+    outline: 2px solid var(--sbb-accent, #b68448);
+    outline-offset: 2px;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card.selected .sbb-gateway-box {
+    background: #fffdf9;
+    border: 2px solid var(--sbb-accent, #b68448);
+    box-shadow: 0 0 0 2px rgba(182, 132, 72, 0.2), 0 6px 16px rgba(66, 52, 48, 0.08);
+  }
+  #sb-book-{{ sid }} .sbb-gateway-check {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid #d9cbb9;
+    background: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-check svg {
+    opacity: 0;
+    transform: scale(0.75);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card.selected .sbb-gateway-check {
+    background: var(--sbb-accent, #b68448);
+    border-color: var(--sbb-accent, #b68448);
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card.selected .sbb-gateway-check svg {
+    opacity: 1;
+    transform: scale(1);
+  }
+  #sb-book-{{ sid }} .sbb-gateway-logo {
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-logo svg {
+    height: 24px;
+    width: auto;
+    display: block;
+  }
+  #sb-book-{{ sid }} .sbb-card-brands {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  #sb-book-{{ sid }} .sbb-card-brands svg {
+    height: 15px;
+    width: auto;
+    display: block;
+    border-radius: 2px;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-caption {
+    margin-top: 7px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--sbb-muted, #93817B);
+    text-align: center;
+    transition: color 0.2s ease;
+  }
+  #sb-book-{{ sid }} .sbb-gateway-card.selected .sbb-gateway-caption {
+    color: var(--sbb-primary, #423430);
+    font-weight: 700;
+  }
+  #sb-book-{{ sid }} .sbb-spinner {
+    width: 16px;
+    height: 16px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #ffffff;
+    border-radius: 50%;
+    animation: sbbSpin-{{ sid }} 0.7s linear infinite;
+  }
+  @keyframes sbbSpin-{{ sid }} {
+    to { transform: rotate(360deg); }
+  }
+  @media (max-width: 390px) {
+    #sb-book-{{ sid }} .sbb-gateway-cards {
+      grid-template-columns: 1fr;
+    }
+  }
+  #sb-book-{{ sid }} .sbb-pay-notice {
+    background: #fff9ef;
+    border: 1px solid #e0be86;
+    border-radius: 10px;
+    padding: 11px 13px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: #6b4914;
+  }
+  #sb-book-{{ sid }} .sbb-total-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 14px;
+  }
+  #sb-book-{{ sid }} .sbb-total-label { font-size: 17px; font-weight: 700; }
+  #sb-book-{{ sid }} .sbb-total-amt { font-size: 22px; font-weight: 800; }
+
+  /* CTA Buttons */
+  #sb-book-{{ sid }} .sbb-nav-right {
+    display: flex;
+    justify-content: flex-end;
+    padding: 12px 70px 0;
+  }
+  #sb-book-{{ sid }} button.sbb-btn-cta {
+    background: var(--sbb-primary, #423430);
+    color: #ffffff;
+    border: none;
+    border-radius: 14px;
+    padding: 6px 6px 6px 18px;
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-width: 240px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.2s ease, opacity 0.2s ease;
+  }
+  #sb-book-{{ sid }} button.sbb-btn-cta:hover:not(:disabled) { filter: brightness(1.08); }
+  #sb-book-{{ sid }} button.sbb-btn-cta:disabled {
+    background: var(--sbb-muted, #93817B);
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+  #sb-book-{{ sid }} button.sbb-btn-cta-wide {
+    width: 100%;
+    min-width: 0;
+  }
+  #sb-book-{{ sid }} .sbb-btn-icon {
+    width: 34px;
+    height: 34px;
+    background: var(--sbb-arrow, #584843);
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    flex-shrink: 0;
+  }
+
+  /* Confirmation Screen */
+  #sb-book-{{ sid }} .sbb-confirm-card {
+    max-width: 640px;
+    margin: 0 auto;
+    background: #ffffff;
+    border: 1px solid #a8d297;
+    border-radius: 20px;
+    padding: 36px 28px;
+    text-align: center;
+  }
+
+  @media (max-width: 820px) {
+    #sb-book-{{ sid }} .sbb-container { padding: 24px 16px 32px; border-radius: 22px; }
+    #sb-book-{{ sid }} .sbb-header,
+    #sb-book-{{ sid }} .sbb-calendar-container,
+    #sb-book-{{ sid }} .sbb-step2-shell,
+    #sb-book-{{ sid }} .sbb-nav-right { padding-left: 0; padding-right: 0; }
+    #sb-book-{{ sid }} .sbb-alert,
+    #sb-book-{{ sid }} .sbb-service-bar,
+    #sb-book-{{ sid }} .sbb-service-picker,
+    #sb-book-{{ sid }} .sbb-provider-wrap { margin-left: 0; margin-right: 0; }
+    #sb-book-{{ sid }} .sbb-calendar-container,
+    #sb-book-{{ sid }} .sbb-step2-layout.has-terms,
+    #sb-book-{{ sid }} .sbb-fields-grid { grid-template-columns: 1fr; }
+    #sb-book-{{ sid }} .sbb-form-card { padding: 20px 16px; }
+    #sb-book-{{ sid }} .sbb-slots-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #sb-book-{{ sid }} .sbb-pay-wrapper { padding: 0; }
+    #sb-book-{{ sid }} .sbb-pay-card { flex-direction: column; padding: 24px 18px; gap: 22px; }
+    #sb-book-{{ sid }} .sbb-pay-divider { width: 100%; height: 1px; margin-top: 0; }
+    #sb-book-{{ sid }} button.sbb-btn-cta { width: 100%; }
+  }
+</style>
+
+<section
+  id="sb-book-{{ sid }}"
+  class="sb-booking-page"
+  data-section-id="{{ sid }}"
+  data-proxy-base="{{ proxy_base | escape }}"
+  data-back-url="{{ back_url | escape }}"
+  data-locale="{{ section.settings.date_locale | default: request.locale.iso_code | escape }}"
+  data-enable-promo="{{ section.settings.enable_promo_codes }}"
+  data-phone-required="{{ section.settings.require_phone }}"
+  data-booking-title="{{ section.settings.title | escape }}"
+  data-booking-subtitle="{{ section.settings.subtitle | escape }}"
+  data-payment-title="{{ section.settings.payment_title | escape }}"
+  data-payment-subtitle="{{ section.settings.payment_subtitle | escape }}"
+  data-payment-unavailable="{{ section.settings.payment_unavailable_message | escape }}"
+  data-prefill-name="{{ prefill_name | escape }}"
+  data-prefill-email="{{ prefill_email | escape }}"
+  data-prefill-phone="{{ prefill_phone | escape }}"
+  data-lbl-select-date="{{ section.settings.label_select_date | escape }}"
+  data-lbl-select-time="{{ section.settings.label_select_time | escape }}"
+  data-lbl-select-date-hint="{{ section.settings.label_select_date_hint | escape }}"
+  data-lbl-continue="{{ section.settings.label_continue | escape }}"
+  data-lbl-pay="{{ section.settings.label_pay | escape }}"
+  data-lbl-confirm-free="{{ section.settings.label_confirm_free | escape }}"
+  data-lbl-free="{{ section.settings.label_free | escape }}"
+  data-lbl-minutes="{{ section.settings.label_minutes | escape }}"
+  data-lbl-summary-date="{{ section.settings.label_summary_date | escape }}"
+  data-lbl-summary-time="{{ section.settings.label_summary_time | escape }}"
+  data-lbl-summary-provider="{{ section.settings.label_summary_provider | escape }}"
+  data-lbl-summary-category="{{ section.settings.label_summary_category | escape }}"
+  data-lbl-summary-price="{{ section.settings.label_summary_price | escape }}"
+  style="
+    --sbb-page-bg: {{ section.settings.page_bg_color }};
+    --sbb-bg: {{ section.settings.background_color }};
+    --sbb-primary: {{ section.settings.primary_color }};
+    --sbb-accent: {{ section.settings.accent_color }};
+    --sbb-muted: {{ section.settings.muted_color }};
+    --sbb-input-bg: {{ section.settings.input_bg }};
+    --sbb-input-border: {{ section.settings.input_border }};
+    --sbb-arrow: {{ section.settings.arrow_bg }};
+    --sbb-disabled: {{ section.settings.disabled_day }};
+    --sbb-pad-top: {{ section.settings.padding_top }}px;
+    --sbb-pad-bottom: {{ section.settings.padding_bottom }}px;
+  "
+>
+  <div class="sbb-container">
+    <button type="button" class="sbb-header-btn" aria-label="Back" data-sbb-top-back>
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M19 12H5M12 19l-7-7 7-7"/>
+      </svg>
+    </button>
+
+    <div class="sbb-header">
+      {%- if section.settings.show_logo -%}
+        <div class="sbb-logo">
+          {%- if section.settings.logo != blank -%}
+            <img src="{{ section.settings.logo | image_url: width: 160 }}" alt="{{ shop.name | escape }}" />
+          {%- else -%}
+            <svg viewBox="0 0 64 64" width="60" height="60" fill="none" aria-hidden="true">
+              <path d="M32 10c-5 8-8 15-8 22 0 7 4 12 8 14 4-2 8-7 8-14 0-7-3-14-8-22z" fill="#8f7e72"/>
+              <path d="M18 20c-3 7-3 15 1 21 3 5 8 7 12 8-4-4-7-10-7-17 0-5 1-9 2-12-3 0-6 0-8 0z" fill="#8f7e72" opacity="0.85"/>
+              <path d="M46 20c3 7 3 15-1 21-3 5-8 7-12 8 4-4 7-10 7-17 0-5-1-9-2-12 3 0 6 0 8 0z" fill="#8f7e72" opacity="0.85"/>
+              <circle cx="32" cy="30" r="3.5" fill="#FEF8F1"/>
+              <path d="M26 39c0-3.5 2.7-6 6-6s6 2.5 6 6v5H26v-5z" fill="#FEF8F1"/>
+            </svg>
+          {%- endif -%}
+        </div>
+      {%- endif -%}
+      <div>
+        <h1 data-sbb-heading>{{ section.settings.title }}</h1>
+        <p data-sbb-subheading>{{ section.settings.subtitle }}</p>
+      </div>
+    </div>
+
+    <div class="sbb-alert" data-sbb-alert hidden role="alert"></div>
+
+    <div class="sbb-service-bar" data-sbb-service-bar hidden></div>
+    <div class="sbb-service-picker" data-sbb-service-picker hidden>
+      <label class="sbb-provider-label" for="sbb-service-sel-{{ sid }}">Select Consultation</label>
+      <select id="sbb-service-sel-{{ sid }}" class="sbb-styled-input" data-sbb-service-select></select>
+    </div>
+
+    <!-- STEP 1: PROVIDER + CALENDAR + TIME SLOTS -->
+    <div class="sbb-step active" data-sbb-step="1">
+      <div class="sbb-provider-wrap" data-sbb-provider-wrap hidden>
+        <span class="sbb-provider-label">{{ section.settings.label_select_provider }}</span>
+        <div class="sbb-provider-chips" data-sbb-provider-chips></div>
+      </div>
+
+      <div class="sbb-calendar-container">
+        <div class="sbb-calendar-section">
+          <div class="sbb-cal-header">
+            <h4 data-sbb-month-year>Loading...</h4>
+            <div class="sbb-month-nav-group">
+              <button type="button" class="sbb-month-nav" aria-label="Previous month" data-sbb-prev-month>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
+              </button>
+              <button type="button" class="sbb-month-nav" aria-label="Next month" data-sbb-next-month>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </button>
+            </div>
+          </div>
+          <div class="sbb-weekdays" data-sbb-weekdays></div>
+          <div class="sbb-cal-grid" data-sbb-cal-grid></div>
+        </div>
+
+        <div class="sbb-timeslots-section">
+          <div>
+            <div class="sbb-slots-header">
+              <h4 data-sbb-slots-heading>{{ section.settings.label_select_date }}</h4>
+              <span class="sbb-date-display" data-sbb-date-display>{{ section.settings.label_select_date_hint }}</span>
+            </div>
+            <div class="sbb-tz-bar" data-sbb-tz-bar hidden></div>
+            <div class="sbb-slots-grid" data-sbb-slots-grid>
+              <p class="sbb-empty-state">{{ section.settings.label_select_date_hint }}</p>
+            </div>
+          </div>
+
+          <div class="sbb-legend">
+            <div class="sbb-legend-item"><span class="sbb-legend-box unavailable"></span><span>{{ section.settings.label_unavailable }}</span></div>
+            <div class="sbb-legend-item"><span class="sbb-legend-box available"></span><span>{{ section.settings.label_available }}</span></div>
+            <div class="sbb-legend-item"><span class="sbb-legend-box selected"></span><span>{{ section.settings.label_selected }}</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sbb-nav-right">
+        <button type="button" class="sbb-btn-cta" data-sbb-to-step2 disabled>
+          <span>{{ section.settings.label_continue }}</span>
+          <span class="sbb-btn-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- STEP 2: BALANCED REGISTRATION FORM & DYNAMIC INTAKE/TERMS -->
+    <div class="sbb-step" data-sbb-step="2">
+      <div class="sbb-step2-shell">
+        <div class="sbb-step2-layout" data-sbb-step2-layout>
+          <div class="sbb-form-card">
+            <h2 class="sbb-form-section-title">{{ section.settings.label_your_details }}</h2>
+            <form data-sbb-reg-form novalidate>
+              <div class="sbb-fields-grid" data-sbb-fields-grid>
+                <div class="sbb-form-group">
+                  <label class="sbb-field-label" for="sbb-name-{{ sid }}">Full Name <span class="sbb-req">*</span></label>
+                  <input id="sbb-name-{{ sid }}" type="text" name="fullName" class="sbb-styled-input" placeholder="Enter your full name" required autocomplete="name" />
+                </div>
+                <div class="sbb-form-group">
+                  <label class="sbb-field-label" for="sbb-email-{{ sid }}">Email Address <span class="sbb-req">*</span></label>
+                  <input id="sbb-email-{{ sid }}" type="email" name="email" class="sbb-styled-input" placeholder="name@example.com" required autocomplete="email" />
+                </div>
+                <div class="sbb-form-group">
+                  <label class="sbb-field-label" for="sbb-phone-{{ sid }}">
+                    Phone Number {% if section.settings.require_phone %}<span class="sbb-req">*</span>{% else %}<span class="sbb-opt">(Optional)</span>{% endif %}
+                  </label>
+                  <input id="sbb-phone-{{ sid }}" type="tel" name="phone" class="sbb-styled-input" placeholder="Enter your phone number" {% if section.settings.require_phone %}required{% endif %} autocomplete="tel" />
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div class="sbb-terms-card" data-sbb-terms-card hidden>
+            <div data-sbb-dynamic-terms></div>
+          </div>
+        </div>
+
+        <div class="sbb-step2-footer">
+          <button type="button" class="sbb-btn-cta" data-sbb-to-step3>
+            <span>{{ section.settings.label_continue }}</span>
+            <span class="sbb-btn-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 3: UNIFIED SUMMARY, PROMO CODE & PAYMENT CARD -->
+    <div class="sbb-step" data-sbb-step="3">
+      <div class="sbb-pay-wrapper">
+        <div class="sbb-pay-card">
+          <div class="sbb-pay-left">
+            <div class="sbb-pay-head">
+              <h3 data-sbb-sum-title>Consultation</h3>
+            </div>
+            <div class="sbb-summary-lines" data-sbb-sum-lines></div>
+          </div>
+
+          <div class="sbb-pay-divider"></div>
+
+          <div class="sbb-pay-right">
+            {%- if section.settings.enable_promo_codes -%}
+              <div>
+                <label class="sbb-promo-label" for="sbb-promo-{{ sid }}">{{ section.settings.label_promo }}</label>
+                <div class="sbb-promo-group">
+                  <input id="sbb-promo-{{ sid }}" type="text" class="sbb-promo-input" placeholder="{{ section.settings.label_promo_placeholder }}" data-sbb-promo-input />
+                  <button type="button" class="sbb-promo-btn" data-sbb-promo-apply>{{ section.settings.label_promo_btn }}</button>
+                </div>
+                <div class="sbb-promo-msg" data-sbb-promo-msg hidden></div>
+              </div>
+            {%- endif -%}
+
+            <div data-sbb-gateway-area></div>
+
+            <div>
+              <div class="sbb-total-row">
+                <span class="sbb-total-label">{{ section.settings.label_total }}</span>
+                <span class="sbb-total-amt" data-sbb-sum-total>$0.00</span>
+              </div>
+              <button type="button" class="sbb-btn-cta sbb-btn-cta-wide" data-sbb-submit disabled>
+                <span data-sbb-submit-text>{{ section.settings.label_pay }}</span>
+                <span class="sbb-btn-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 4: CONFIRMATION SCREEN (Free Bookings when active) -->
+    <div class="sbb-step" data-sbb-step="4">
+      <div class="sbb-confirm-card" data-sbb-confirm-card></div>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  const root = document.getElementById('sb-book-{{ sid }}');
+  if (!root || root.dataset.sbInit === '1') return;
+  root.dataset.sbInit = '1';
+
+  const sid = root.dataset.sectionId || 'sb';
+  const SIMPLYBOOK_IMG_HOST = 'https://user-api.simplybook.me';
+  const proxyBase = (root.dataset.proxyBase || '/apps/booking').replace(/\/$/, '');
+  const backUrl = root.dataset.backUrl || '';
+  const locale = root.dataset.locale || navigator.language || 'en-US';
+  const enablePromo = root.dataset.enablePromo === 'true';
+  const phoneRequired = root.dataset.phoneRequired === 'true';
+
+  const copy = {
+    bookingTitle: root.dataset.bookingTitle || 'Registration & Booking',
+    bookingSubtitle: root.dataset.bookingSubtitle || 'Complete your consultation booking in one place.',
+    paymentTitle: root.dataset.paymentTitle || 'Payment & Confirmation',
+    paymentSubtitle: root.dataset.paymentSubtitle || 'Review your appointment and complete your booking.',
+    paymentUnavailable: root.dataset.paymentUnavailable || 'Online payment is not yet configured for this store. Booking submission is disabled until a payment gateway is active.',
+    selectDate: root.dataset.lblSelectDate || 'Select Date',
+    selectTime: root.dataset.lblSelectTime || 'Select a Time',
+    selectDateHint: root.dataset.lblSelectDateHint || 'Please select a date first',
+    pay: root.dataset.lblPay || 'Proceed to payment',
+    confirmFree: root.dataset.lblConfirmFree || 'Confirm Booking',
+    free: root.dataset.lblFree || 'Free',
+    minutes: root.dataset.lblMinutes || 'Minutes',
+    summaryDate: root.dataset.lblSummaryDate || 'Date:',
+    summaryTime: root.dataset.lblSummaryTime || 'Time:',
+    summaryProvider: root.dataset.lblSummaryProvider || 'Responsible Vaidya:',
+    summaryCategory: root.dataset.lblSummaryCategory || 'Category:',
+    summaryPrice: root.dataset.lblSummaryPrice || 'Price:'
+  };
+
+  const headingEl = root.querySelector('[data-sbb-heading]');
+  const subheadingEl = root.querySelector('[data-sbb-subheading]');
+  const alertEl = root.querySelector('[data-sbb-alert]');
+  const serviceBarEl = root.querySelector('[data-sbb-service-bar]');
+  const servicePickerEl = root.querySelector('[data-sbb-service-picker]');
+  const serviceSelectEl = root.querySelector('[data-sbb-service-select]');
+  const providerWrapEl = root.querySelector('[data-sbb-provider-wrap]');
+  const providerChipsEl = root.querySelector('[data-sbb-provider-chips]');
+  const monthYearEl = root.querySelector('[data-sbb-month-year]');
+  const weekdaysEl = root.querySelector('[data-sbb-weekdays]');
+  const calGridEl = root.querySelector('[data-sbb-cal-grid]');
+  const prevMonthBtn = root.querySelector('[data-sbb-prev-month]');
+  const nextMonthBtn = root.querySelector('[data-sbb-next-month]');
+  const slotsHeadingEl = root.querySelector('[data-sbb-slots-heading]');
+  const dateDisplayEl = root.querySelector('[data-sbb-date-display]');
+  const tzBarEl = root.querySelector('[data-sbb-tz-bar]');
+  const slotsGridEl = root.querySelector('[data-sbb-slots-grid]');
+  const toStep2Btn = root.querySelector('[data-sbb-to-step2]');
+  const step2LayoutEl = root.querySelector('[data-sbb-step2-layout]');
+  const regForm = root.querySelector('[data-sbb-reg-form]');
+  const fieldsGridEl = root.querySelector('[data-sbb-fields-grid]');
+  const termsCardEl = root.querySelector('[data-sbb-terms-card]');
+  const dynamicTermsEl = root.querySelector('[data-sbb-dynamic-terms]');
+  const toStep3Btn = root.querySelector('[data-sbb-to-step3]');
+  const sumTitleEl = root.querySelector('[data-sbb-sum-title]');
+  const sumLinesEl = root.querySelector('[data-sbb-sum-lines]');
+  const sumTotalEl = root.querySelector('[data-sbb-sum-total]');
+  const gatewayAreaEl = root.querySelector('[data-sbb-gateway-area]');
+  const submitBtn = root.querySelector('[data-sbb-submit]');
+  const submitTextEl = root.querySelector('[data-sbb-submit-text]');
+  const confirmCardEl = root.querySelector('[data-sbb-confirm-card]');
+  const promoInput = root.querySelector('[data-sbb-promo-input]');
+  const promoApplyBtn = root.querySelector('[data-sbb-promo-apply]');
+  const promoMsgEl = root.querySelector('[data-sbb-promo-msg]');
+
+  const state = {
+    step: 1,
+    servicesMap: {},
+    selectedService: null,
+    performers: [],
+    selectedProvider: null,
+    minDateStr: null,
+    minYear: null,
+    minMonth: null,
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth() + 1,
+    calReqSeq: 0,
+    slotsMap: {},
+    selectedDate: null,
+    selectedTime: null,
+    intakeFields: [],
+    clientData: {
+      name: root.dataset.prefillName || '',
+      email: root.dataset.prefillEmail || '',
+      phone: root.dataset.prefillPhone || ''
+    },
+    additionalFields: {},
+    paymentConfig: {
+      currency: 'USD',
+      anyConfigured: false,
+      providers: { stripe: { configured: false }, paypal: { configured: false } }
+    },
+    selectedGateway: null,
+    appliedPromo: null,
+    idempotencyKey: null,
+    isSubmitting: false,
+    companyTimezone: null,
+    tzIntervalId: null
+  };
+
+  const GATEWAY_SVGS = {
+    check: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 8.5 6.5 12 13 4.5"></polyline></svg>',
+    stripeLogo: '<svg viewBox="0 0 60 25" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stripe"><path fill="#635BFF" fill-rule="evenodd" d="M59.64 14.28h-8.06c.19 1.93 1.6 2.55 3.2 2.55 1.64 0 2.96-.37 4.05-.95v3.32a8.33 8.33 0 0 1-4.56 1.1c-4.01 0-6.83-2.5-6.83-7.48 0-4.19 2.39-7.52 6.3-7.52 3.92 0 5.96 3.28 5.96 7.5 0 .4-.04 1.26-.06 1.48zm-5.92-5.62c-1.03 0-2.17.73-2.17 2.58h4.25c0-1.85-1.07-2.58-2.08-2.58zM40.95 20.3c-1.44 0-2.32-.6-2.9-1.04l-.02 4.63-4.12.87V5.57h3.76l.08 1.02a4.7 4.7 0 0 1 3.23-1.29c2.9 0 5.62 2.6 5.62 7.4 0 5.23-2.7 7.6-5.65 7.6zM40 8.95c-.95 0-1.54.34-1.97.81l.02 6.12c.4.44.98.78 1.95.78 1.52 0 2.54-1.65 2.54-3.87 0-2.15-1.04-3.84-2.54-3.84zM28.24 5.57h4.13v14.44h-4.13V5.57zm0-4.7L32.37 0v3.36l-4.13.88V.88zm-4.32 9.35v9.79H19.8V5.57h3.7l.12 1.22c1-1.77 3.07-1.41 3.62-1.22v3.79c-.52-.17-2.29-.43-3.32.86zm-8.55 4.72c0 2.43 2.6 1.68 3.12 1.46v3.36c-.55.3-1.54.54-2.89.54a4.15 4.15 0 0 1-4.27-4.24l.01-13.17 4.02-.86v3.54h3.14V9.1h-3.13v5.85zm-4.91.7c0 2.97-2.31 4.66-5.73 4.66a11.2 11.2 0 0 1-4.46-.93v-3.93c1.38.75 3.1 1.31 4.46 1.31.92 0 1.53-.24 1.53-1C6.26 13.77 0 14.51 0 9.95 0 7.04 2.28 5.3 5.62 5.3c1.36 0 2.72.2 4.09.75v3.88a9.23 9.23 0 0 0-4.1-1.06c-.86 0-1.44.25-1.44.9 0 1.85 6.29.97 6.29 5.88z"/></svg>',
+    paypalLogo: '<svg viewBox="0 0 101 26" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PayPal"><path fill="#003087" d="M18.92 3.12C17.85 1.9 15.92 1.4 13.45 1.4H6.1c-.52 0-.96.38-1.04.89L2.04 21.48c-.06.38.23.73.62.73h4.49l1.13-7.15-.03.22c.08-.51.52-.89 1.04-.89h2.17c4.26 0 7.6-1.73 8.58-6.74.03-.15.05-.3.07-.44.29-1.85 0-3.11-1.19-4.09z"/><path fill="#0070BA" d="M20.11 7.21c-.02.14-.04.29-.07.44-.98 5.01-4.32 6.74-8.58 6.74H9.29c-.52 0-.96.38-1.04.89l-1.41 8.93c-.05.33.2.63.54.63h3.79c.45 0 .84-.33.91-.78l.04-.2.72-4.58.05-.25c.07-.45.46-.78.91-.78h.57c3.72 0 6.64-1.51 7.49-5.89.36-1.83.17-3.36-.77-4.43-.28-.32-.64-.59-1.06-.82z"/><path fill="#001C64" d="M19.16 6.83a7.9 7.9 0 0 0-.98-.22 12.6 12.6 0 0 0-2-.15h-6.06a.92.92 0 0 0-.91.78L7.92 15.4l-.04.24c.08-.51.52-.89 1.04-.89h2.17c4.26 0 7.6-1.73 8.58-6.74.03-.15.05-.3.07-.44-.18-.28-.38-.52-.58-.74z"/><text x="27" y="19" fill="#003087" font-family="DM Sans, Arial, sans-serif" font-size="16" font-weight="800" letter-spacing="-0.4">Pay</text><text x="56" y="19" fill="#0079C1" font-family="DM Sans, Arial, sans-serif" font-size="16" font-weight="800" letter-spacing="-0.4">Pal</text></svg>',
+    cardBrands: [
+      '<svg viewBox="0 0 28 18" xmlns="http://www.w3.org/2000/svg" aria-label="Mastercard"><rect width="28" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><circle cx="11.2" cy="9" r="5" fill="#EB001B"/><circle cx="16.8" cy="9" r="5" fill="#F79E1B"/><path d="M14 5.15a5 5 0 0 0 0 7.7 5 5 0 0 0 0-7.7z" fill="#FF5F00"/></svg>',
+      '<svg viewBox="0 0 30 18" xmlns="http://www.w3.org/2000/svg" aria-label="Visa"><rect width="30" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><text x="15" y="12.5" text-anchor="middle" fill="#1A1F71" font-family="Arial, sans-serif" font-size="9.5" font-weight="800" font-style="italic">VISA</text></svg>',
+      '<svg viewBox="0 0 32 18" xmlns="http://www.w3.org/2000/svg" aria-label="American Express"><rect width="32" height="18" rx="2.5" fill="#2E77BC"/><text x="16" y="12" text-anchor="middle" fill="#fff" font-family="Arial, sans-serif" font-size="7.5" font-weight="800" letter-spacing="0.2">AMEX</text></svg>',
+      '<svg viewBox="0 0 30 18" xmlns="http://www.w3.org/2000/svg" aria-label="Discover"><rect width="30" height="18" rx="2.5" fill="#fff" stroke="#e5dfd6"/><path d="M18 18h9.5a2.5 2.5 0 0 0 2.5-2.5V9.5L18 18z" fill="#F47216"/><circle cx="15" cy="9" r="3.4" fill="#F47216"/></svg>'
+    ].join('')
+  };
+
+  function formatTimeAmPm(rawTime) {
+    if (!rawTime) return '-';
+    const match = String(rawTime).trim().match(/^(\d{1,2}):(\d{2})/);
+    if (!match) return String(rawTime);
+    let hours = parseInt(match[1], 10);
+    const minutes = match[2];
+    if (!Number.isFinite(hours) || hours < 0 || hours > 23) return String(rawTime);
+    const suffix = hours >= 12 ? 'PM' : 'AM';
+    hours = hours % 12 || 12;
+    return `${hours}:${minutes} ${suffix}`;
+  }
+
+  function startCompanyTimezoneClock(tzName) {
+    if (!tzName || !tzBarEl) return;
+    state.companyTimezone = tzName;
+
+    function updateClock() {
+      try {
+        const now = new Date();
+        const timeText = new Intl.DateTimeFormat('en-US', {
+          timeZone: tzName,
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true
+        }).format(now);
+        const tzParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: tzName,
+          timeZoneName: 'short'
+        }).formatToParts(now);
+        const tzShort = tzParts.find((p) => p.type === 'timeZoneName')?.value || tzName;
+        const readableTz = tzName.replace(/_/g, ' ');
+        tzBarEl.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg><span>Current time: <strong>${escapeHtml(timeText)} ${escapeHtml(tzShort)}</strong> (${escapeHtml(readableTz)})</span>`;
+        tzBarEl.hidden = false;
+      } catch {
+        tzBarEl.innerHTML = `<span>Timezone: <strong>${escapeHtml(tzName)}</strong></span>`;
+        tzBarEl.hidden = false;
+      }
+    }
+
+    updateClock();
+    if (state.tzIntervalId) clearInterval(state.tzIntervalId);
+    state.tzIntervalId = setInterval(updateClock, 30000);
+  }
+
+  function resetIdempotencyKey() {
+    state.idempotencyKey = `sb_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function parseJsonSafely(res, label) {
+    if (!res) return null;
+    try {
+      const rawText = await res.text();
+      if (!rawText) return null;
+      return JSON.parse(rawText);
+    } catch (err) {
+      console.error(`[SimplyBook Booking] Non-JSON response for ${label} (HTTP ${res.status}):`, err);
+      return null;
+    }
+  }
+
+  function parseStrictPrice(item) {
+    if (item && item._hasValidPrice === false) return { valid: false, value: null };
+    if (item && item._hasValidPrice === true && typeof item._price === 'number') {
+      return { valid: true, value: item._price };
+    }
+    const candidates = [item?.price_with_tax, item?.price, item?.price_without_tax];
+    for (const c of candidates) {
+      if (c === null || c === undefined) continue;
+      if (typeof c === 'number' && Number.isFinite(c) && c >= 0) return { valid: true, value: c };
+      const s = String(c).trim();
+      if (/^\d+(?:\.\d+)?$/.test(s)) return { valid: true, value: Number(s) };
+    }
+    return { valid: false, value: null };
+  }
+
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showAlert(type, msg) {
+    if (!msg) { alertEl.hidden = true; return; }
+    alertEl.className = `sbb-alert sbb-alert--${type}`;
+    alertEl.textContent = msg;
+    alertEl.hidden = false;
+  }
+
+  function resolveImageUrl(item) {
+    if (!item) return '';
+    if (item._imageUrl) return item._imageUrl;
+    if (item.picture_path) {
+      const p = String(item.picture_path).trim();
+      if (p) return /^https?:\/\//i.test(p) ? p : SIMPLYBOOK_IMG_HOST + (p.startsWith('/') ? p : '/' + p);
+    }
+    return '';
+  }
+
+  function resolveSessionType(item) {
+    if (item?._sessionType === 'online' || item?._sessionType === 'in_person') return item._sessionType;
+    const flag = item?.online_meeting_is_enabled;
+    if (flag === true || flag === 1 || flag === '1' || flag === 'true') return 'online';
+    const name = String(item?.name || '').toLowerCase();
+    if (/\b(online|zoom|video|virtual|webinar)\b/i.test(name) && !/\b(in[- ]?person|visit)\b/i.test(name)) return 'online';
+    return 'in_person';
+  }
+
+  function formatMoney(amount, currency, hasValidPrice) {
+    if (hasValidPrice === false || amount === null || amount === undefined) return 'Price unavailable';
+    const num = Number(amount);
+    if (!Number.isFinite(num) || num < 0) return 'Price unavailable';
+    if (num === 0) return copy.free;
+    try {
+      return new Intl.NumberFormat(locale, {
+        style: 'currency',
+        currency: (currency || state.paymentConfig.currency || 'USD').toUpperCase()
+      }).format(num);
+    } catch {
+      return `${(currency || 'USD').toUpperCase()} ${num.toFixed(2)}`;
+    }
+  }
+
+  function formatDateLong(iso) {
+    if (!iso) return copy.selectDateHint;
+    const parts = String(iso).split('-').map(Number);
+    if (parts.length !== 3) return iso;
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    try {
+      return dt.toLocaleDateString(locale, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+    } catch {
+      return iso;
+    }
+  }
+
+  // Dynamic Monday-first weekday labels computed from the current week (no hardcoded year/date)
+  function renderWeekdayHeaders() {
+    const today = new Date();
+    const diffToMonday = (today.getDay() + 6) % 7;
+    const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - diffToMonday);
+    const names = [];
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
+      try {
+        names.push(d.toLocaleDateString(locale, { weekday: 'short' }).slice(0, 2));
+      } catch {
+        names.push(['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'][i]);
+      }
+    }
+    weekdaysEl.innerHTML = names.map((n) => `<div>${escapeHtml(n)}</div>`).join('');
+  }
+
+  function goToStep(n) {
+    state.step = n;
+    showAlert(null, '');
+    root.querySelectorAll('[data-sbb-step]').forEach((el) => {
+      el.classList.toggle('active', Number(el.getAttribute('data-sbb-step')) === n);
+    });
+
+    // Show service summary strip on Steps 1 & 2; hide on Step 3 & 4 to avoid duplicating summary card
+    if (state.selectedService) {
+      serviceBarEl.hidden = n >= 3;
+    }
+
+    if (n === 3) {
+      headingEl.textContent = copy.paymentTitle;
+      subheadingEl.textContent = copy.paymentSubtitle;
+      renderStep3();
+    } else {
+      headingEl.textContent = copy.bookingTitle;
+      subheadingEl.textContent = copy.bookingSubtitle;
+    }
+    root.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function updateStep1Cta() {
+    toStep2Btn.disabled = !(state.selectedService && state.selectedProvider && state.selectedDate && state.selectedTime);
+  }
+
+  function renderServiceBar() {
+    const svc = state.selectedService;
+    if (!svc) { serviceBarEl.hidden = true; return; }
+    const img = svc._resolvedImage;
+    const modeText = svc._sessionType === 'online' ? 'Online' : 'In-Person';
+    const durText = svc.duration && String(svc.hide_duration) !== '1' ? `${svc.duration} ${copy.minutes}` : '';
+    serviceBarEl.innerHTML = `
+      <div class="sbb-service-bar-left">
+        ${img ? `<img class="sbb-service-thumb" src="${escapeHtml(img)}" alt="${escapeHtml(svc.name)}" onerror="this.style.display='none';" />` : ''}
+        <div>
+          <div class="sbb-service-name">${escapeHtml(svc.name)}</div>
+          <div class="sbb-service-meta">${escapeHtml([modeText, durText].filter(Boolean).join(' • '))}</div>
+        </div>
+      </div>
+      <div class="sbb-service-price">${escapeHtml(formatMoney(svc._price, svc._currency, svc._hasValidPrice))}</div>`;
+    serviceBarEl.hidden = state.step >= 3;
+  }
+
+  function renderProviders() {
+    if (state.performers.length <= 1) {
+      providerWrapEl.hidden = true;
+      return;
+    }
+    providerWrapEl.hidden = false;
+    providerChipsEl.innerHTML = state.performers.map((p) => {
+      const sel = state.selectedProvider && String(state.selectedProvider.id) === String(p.id);
+      const img = resolveImageUrl(p);
+      const avatar = img
+        ? `<img class="sbb-provider-avatar" src="${escapeHtml(img)}" alt="${escapeHtml(p.name)}" onerror="this.style.display='none';" />`
+        : `<span class="sbb-provider-avatar">${escapeHtml(String(p.name || 'P').charAt(0).toUpperCase())}</span>`;
+      return `<button type="button" class="sbb-provider-chip${sel ? ' selected' : ''}" data-sbb-prov="${escapeHtml(p.id)}">${avatar}<span>${escapeHtml(p.name)}</span></button>`;
+    }).join('');
+
+    providerChipsEl.querySelectorAll('[data-sbb-prov]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const found = state.performers.find((p) => String(p.id) === btn.getAttribute('data-sbb-prov'));
+        if (found) selectProvider(found);
+      });
+    });
+  }
+
+  function updatePrevMonthButtonState() {
+    if (!state.minYear || !state.minMonth) {
+      prevMonthBtn.disabled = false;
+      return;
+    }
+    const atMinMonth =
+      state.calYear < state.minYear ||
+      (state.calYear === state.minYear && state.calMonth <= state.minMonth);
+    prevMonthBtn.disabled = atMinMonth;
+  }
+
+  // Fetches working days + verified open slots for a given month directly from SimplyBook
+  async function fetchMonthSlotsMap(year, month) {
+    const qs = new URLSearchParams({
+      year: String(year),
+      month: String(month),
+      unitId: String(state.selectedProvider.id),
+      eventId: String(state.selectedService.id),
+      count: '1'
+    });
+    const res = await fetch(`${proxyBase}/calendar?${qs.toString()}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    const json = await parseJsonSafely(res, 'calendar');
+    if (!res.ok || !json || !json.success) {
+      throw new Error((json && json.error) || 'Failed to load calendar availability.');
+    }
+
+    const rawCal = json.data || {};
+    const workingDays = Object.entries(rawCal)
+      .filter(([dateStr, info]) => {
+        if (state.minDateStr && dateStr < state.minDateStr) return false;
+        return String(info?.is_day_off) === '0' || info?.is_day_off === false || info?.is_day_off === 0;
+      })
+      .map(([dateStr]) => dateStr);
+
+    const slotsMap = {};
+
+    if (json.slotChecked && json.slotsByDate && typeof json.slotsByDate === 'object') {
+      workingDays.forEach((d) => {
+        const entry = json.slotsByDate[d];
+        const times = Array.isArray(entry) ? entry : (entry && typeof entry === 'object' ? Object.values(entry) : []);
+        if (times.length > 0) slotsMap[d] = times;
+      });
+      return slotsMap;
+    }
+
+    // Standard per-day SimplyBook slot lookup (works regardless of backend version)
+    if (workingDays.length > 0) {
+      await Promise.all(workingDays.map(async (d) => {
+        try {
+          const sQs = new URLSearchParams({
+            date: d,
+            eventId: String(state.selectedService.id),
+            unitId: String(state.selectedProvider.id),
+            count: '1'
+          });
+          const sRes = await fetch(`${proxyBase}/slots?${sQs.toString()}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+          const sJson = await parseJsonSafely(sRes, 'slots');
+          const entry = sJson?.success && sJson.data ? sJson.data[d] : null;
+          const times = Array.isArray(entry) ? entry : (entry && typeof entry === 'object' ? Object.values(entry) : []);
+          if (times.length > 0) slotsMap[d] = times;
+        } catch {}
+      }));
+    }
+
+    return slotsMap;
+  }
+
+  async function selectProvider(prov) {
+    state.selectedProvider = prov;
+    state.selectedDate = null;
+    state.selectedTime = null;
+    state.slotsMap = {};
+    resetIdempotencyKey();
+    slotsHeadingEl.textContent = copy.selectDate;
+    dateDisplayEl.textContent = copy.selectDateHint;
+    slotsGridEl.innerHTML = `<p class="sbb-empty-state">${escapeHtml(copy.selectDateHint)}</p>`;
+    renderProviders();
+    updateStep1Cta();
+
+    const reqSeq = ++state.calReqSeq;
+    monthYearEl.textContent = 'Finding available dates...';
+    calGridEl.innerHTML = `<div style="grid-column:1/-1;padding:22px 0;text-align:center;color:#93817B;font-size:14px;">Checking available dates...</div>`;
+
+    // Ask SimplyBook for the provider's authoritative first working day (in SimplyBook's company timezone)
+    let startYear = new Date().getFullYear();
+    let startMonth = new Date().getMonth() + 1;
+    state.minDateStr = null;
+
+    try {
+      const fwdRes = await fetch(`${proxyBase}/first-working-day?unitId=${encodeURIComponent(prov.id)}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      const fwdJson = await parseJsonSafely(fwdRes, 'first-working-day');
+      if (reqSeq !== state.calReqSeq) return;
+      if (fwdRes.ok && fwdJson && fwdJson.success && fwdJson.date && /^\d{4}-\d{2}-\d{2}/.test(String(fwdJson.date))) {
+        const cleanDate = String(fwdJson.date).slice(0, 10);
+        state.minDateStr = cleanDate;
+        const [fy, fm] = cleanDate.split('-').map(Number);
+        startYear = fy;
+        startMonth = fm;
+      }
+    } catch {}
+
+    state.minYear = startYear;
+    state.minMonth = startMonth;
+
+    let foundYear = startYear;
+    let foundMonth = startMonth;
+    let foundSlotsMap = {};
+
+    // Scan up to 12 months from SimplyBook's first working month to land on a month with open slots
+    for (let offset = 0; offset < 12; offset++) {
+      if (reqSeq !== state.calReqSeq) return;
+      const target = new Date(startYear, startMonth - 1 + offset, 1);
+      const y = target.getFullYear();
+      const m = target.getMonth() + 1;
+      try {
+        const monthSlots = await fetchMonthSlotsMap(y, m);
+        if (reqSeq !== state.calReqSeq) return;
+        if (offset === 0) {
+          foundYear = y;
+          foundMonth = m;
+          foundSlotsMap = monthSlots;
+        }
+        if (Object.keys(monthSlots).length > 0) {
+          foundYear = y;
+          foundMonth = m;
+          foundSlotsMap = monthSlots;
+          break;
+        }
+      } catch (err) {
+        if (offset === 0) {
+          calGridEl.innerHTML = `<div style="grid-column:1/-1;padding:18px;text-align:center;color:#9e2412;font-size:13.5px;">${escapeHtml(err.message)}</div>`;
+          return;
+        }
+      }
+    }
+
+    if (reqSeq !== state.calReqSeq) return;
+    state.calYear = foundYear;
+    state.calMonth = foundMonth;
+    state.slotsMap = foundSlotsMap;
+    renderCalendarHeaderAndGrid();
+  }
+
+  async function loadCalendarMonth() {
+    if (!state.selectedProvider || !state.selectedService) return;
+    const reqSeq = ++state.calReqSeq;
+
+    state.selectedDate = null;
+    state.selectedTime = null;
+    state.slotsMap = {};
+    slotsHeadingEl.textContent = copy.selectDate;
+    dateDisplayEl.textContent = copy.selectDateHint;
+    slotsGridEl.innerHTML = `<p class="sbb-empty-state">${escapeHtml(copy.selectDateHint)}</p>`;
+    updateStep1Cta();
+    updatePrevMonthButtonState();
+
+    const dt = new Date(state.calYear, state.calMonth - 1, 1);
+    try {
+      monthYearEl.textContent = dt.toLocaleDateString(locale, { month: 'long', year: 'numeric' });
+    } catch {
+      monthYearEl.textContent = `${state.calYear}-${String(state.calMonth).padStart(2, '0')}`;
+    }
+    calGridEl.innerHTML = `<div style="grid-column:1/-1;padding:22px 0;text-align:center;color:#93817B;font-size:14px;">Loading calendar...</div>`;
+
+    try {
+      const monthSlots = await fetchMonthSlotsMap(state.calYear, state.calMonth);
+      if (reqSeq !== state.calReqSeq) return;
+      state.slotsMap = monthSlots;
+      renderCalendarHeaderAndGrid();
+    } catch (err) {
+      if (reqSeq !== state.calReqSeq) return;
+      calGridEl.innerHTML = `<div style="grid-column:1/-1;padding:18px;text-align:center;color:#9e2412;font-size:13.5px;">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderCalendarHeaderAndGrid() {
+    const y = state.calYear;
+    const m = state.calMonth;
+    updatePrevMonthButtonState();
+
+    const monthDt = new Date(y, m - 1, 1);
+    try {
+      monthYearEl.textContent = monthDt.toLocaleDateString(locale, { month: 'long', year: 'numeric' });
+    } catch {
+      monthYearEl.textContent = `${y}-${String(m).padStart(2, '0')}`;
+    }
+
+    const firstDow = new Date(y, m - 1, 1).getDay();
+    const offset = firstDow === 0 ? 6 : firstDow - 1; // Monday = 0 .. Sunday = 6
+    const daysInMonth = new Date(y, m, 0).getDate();
+
+    const cells = [];
+    for (let i = 0; i < offset; i++) cells.push('<div class="sbb-day-spacer" aria-hidden="true"></div>');
+
+    let totalAvailableInMonth = 0;
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const slots = state.slotsMap[iso];
+      const hasSlots = Array.isArray(slots) && slots.length > 0;
+      if (hasSlots) totalAvailableInMonth += 1;
+
+      const selected = state.selectedDate === iso;
+      const cls = ['sbb-day', hasSlots ? 'is-available' : '', selected ? 'selected' : ''].filter(Boolean).join(' ');
+      cells.push(`<button type="button" class="${cls}" data-sbb-day="${iso}" aria-pressed="${selected ? 'true' : 'false'}" title="${hasSlots ? 'Available' : 'Unavailable'}" ${hasSlots ? '' : 'disabled'}>${d}</button>`);
+    }
+
+    calGridEl.innerHTML = cells.join('');
+    calGridEl.querySelectorAll('[data-sbb-day]:not(:disabled)').forEach((btn) => {
+      btn.addEventListener('click', () => selectDate(btn.getAttribute('data-sbb-day')));
+    });
+
+    if (totalAvailableInMonth === 0 && !state.selectedDate) {
+      slotsGridEl.innerHTML = `<p class="sbb-empty-state">No open dates in this month. Try the next month.</p>`;
+    }
+  }
+
+  async function selectDate(iso) {
+    state.selectedDate = iso;
+    state.selectedTime = null;
+    resetIdempotencyKey();
+    slotsHeadingEl.textContent = copy.selectTime;
+    dateDisplayEl.textContent = formatDateLong(iso);
+    renderCalendarHeaderAndGrid();
+    updateStep1Cta();
+
+    if (Array.isArray(state.slotsMap[iso])) {
+      renderSlots(state.slotsMap[iso]);
+    } else {
+      slotsGridEl.innerHTML = `<p class="sbb-empty-state">Loading available times...</p>`;
+    }
+
+    try {
+      const qs = new URLSearchParams({
+        date: iso,
+        eventId: String(state.selectedService.id),
+        unitId: String(state.selectedProvider.id),
+        count: '1'
+      });
+      const res = await fetch(`${proxyBase}/slots?${qs.toString()}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      const json = await parseJsonSafely(res, 'slots');
+      if (res.ok && json && json.success && json.data && state.selectedDate === iso) {
+        const entry = json.data[iso];
+        const times = Array.isArray(entry) ? entry : (entry && typeof entry === 'object' ? Object.values(entry) : []);
+        state.slotsMap[iso] = times;
+        renderSlots(times);
+      }
+    } catch {}
+  }
+
+  function renderSlots(times) {
+    if (!Array.isArray(times) || !times.length) {
+      slotsGridEl.innerHTML = `<p class="sbb-empty-state">No available slots for this date.</p>`;
+      return;
+    }
+    slotsGridEl.innerHTML = times.map((t) => {
+      const raw = String(t);
+      const label = formatTimeAmPm(raw);
+      const sel = state.selectedTime === raw;
+      return `<button type="button" class="sbb-slot${sel ? ' selected' : ''}" data-sbb-slot="${escapeHtml(raw)}">${escapeHtml(label)}</button>`;
+    }).join('');
+
+    slotsGridEl.querySelectorAll('[data-sbb-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedTime = btn.getAttribute('data-sbb-slot');
+        slotsGridEl.querySelectorAll('[data-sbb-slot]').forEach((b) => {
+          b.classList.toggle('selected', b.getAttribute('data-sbb-slot') === state.selectedTime);
+        });
+        updateStep1Cta();
+      });
+    });
+  }
+
+  function stripTags(html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(html || '');
+    return (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function formatDateSummary(iso) {
+    if (!iso) return '-';
+    const parts = String(iso).split('-').map(Number);
+    if (parts.length !== 3) return iso;
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    try {
+      return dt.toLocaleDateString(locale, { year: 'numeric', month: 'long', day: 'numeric' });
+    } catch {
+      return iso;
+    }
+  }
+
+  function isFieldMandatory(f) {
+    if (!f || typeof f !== 'object') return false;
+    const type = String(f.type || 'text').toLowerCase();
+    if (type === 'static') return false;
+
+    // SimplyBook JSON-RPC returns is_null: "1" / 1 / true for OPTIONAL fields,
+    // and is_null: null / "" / "0" / 0 / false for REQUIRED fields.
+    if (Object.prototype.hasOwnProperty.call(f, 'is_null')) {
+      const v = f.is_null;
+      const isOptional = v === '1' || v === 1 || v === true || String(v).toLowerCase() === 'true';
+      return !isOptional;
+    }
+
+    if (f.is_required === true || f.is_required === 1 || f.is_required === '1' || String(f.is_required).toLowerCase() === 'true') return true;
+    if (f.required === true || f.required === 1 || f.required === '1' || String(f.required).toLowerCase() === 'true') return true;
+    if (f.mandatory === true || f.mandatory === 1 || f.mandatory === '1' || String(f.mandatory).toLowerCase() === 'true') return true;
+    if (Object.prototype.hasOwnProperty.call(f, 'optional')) {
+      return f.optional === false || f.optional === 0 || f.optional === '0' || String(f.optional).toLowerCase() === 'false';
+    }
+    return false;
+  }
+
+  function parseFieldOptions(rawValues) {
+    if (!rawValues) return [];
+    if (typeof rawValues === 'string') {
+      return rawValues.split(',').map((s) => s.trim()).filter(Boolean).map((v) => ({ value: v, label: v }));
+    }
+    if (Array.isArray(rawValues)) {
+      return rawValues.map((o) => {
+        const val = typeof o === 'object' && o !== null ? String(o.value ?? o.label ?? o.name ?? '') : String(o);
+        const lbl = typeof o === 'object' && o !== null ? String(o.label ?? o.name ?? o.value ?? '') : String(o);
+        return { value: val.trim(), label: stripTags(lbl) };
+      }).filter((o) => o.value);
+    }
+    if (typeof rawValues === 'object') {
+      return Object.entries(rawValues).map(([k, v]) => {
+        if (typeof v === 'object' && v !== null) {
+          return { value: String(v.value ?? k).trim(), label: stripTags(v.label ?? v.name ?? v.value ?? k) };
+        }
+        return { value: String(v).trim(), label: stripTags(v) };
+      }).filter((o) => o.value);
+    }
+    return [];
+  }
+
+  function renderIntakeForms() {
+    // Remove previously appended dynamic intake fields while preserving the 3 core customer fields
+    fieldsGridEl.querySelectorAll('[data-sbb-dynamic-group]').forEach((el) => el.remove());
+    dynamicTermsEl.innerHTML = '';
+
+    const fields = [...state.intakeFields].sort((a, b) => Number(a.pos ?? a.order ?? 99) - Number(b.pos ?? b.order ?? 99));
+    const checkboxFields = [];
+    let staticTermsTitle = '';
+
+    fields.forEach((field, idx) => {
+      const key = String(field.name || field.id || `field_${idx}`);
+      const type = String(field.type || 'text').toLowerCase();
+      const label = stripTags(field.title || field.label || key);
+      const mandatory = isFieldMandatory(field);
+
+      if (type === 'static') {
+        if (!staticTermsTitle && label.length > 2) staticTermsTitle = label;
+        return;
+      }
+
+      if (type === 'checkbox' || type === 'agreement' || type === 'terms') {
+        checkboxFields.push({ key, label, mandatory });
+        return;
+      }
+
+      const saved = state.additionalFields[key] ?? '';
+      const inputId = `sbb-in-${sid}-${idx}`;
+      const group = document.createElement('div');
+      group.className = 'sbb-form-group' + (type === 'textarea' ? ' is-full' : '');
+      group.setAttribute('data-sbb-dynamic-group', '1');
+
+      const lblEl = document.createElement('label');
+      lblEl.className = 'sbb-field-label';
+      lblEl.htmlFor = inputId;
+      lblEl.innerHTML = `${escapeHtml(label)} ${mandatory ? '<span class="sbb-req">*</span>' : '<span class="sbb-opt">(Optional)</span>'}`;
+      group.appendChild(lblEl);
+
+      if (type === 'radio') {
+        const opts = parseFieldOptions(field.values);
+        const row = document.createElement('div');
+        row.className = 'sbb-radio-row';
+        row.dataset.sbbIntakeRadioKey = key;
+        row.dataset.sbbMandatory = mandatory ? '1' : '0';
+        row.dataset.sbbLabel = label;
+
+        opts.forEach((o, oi) => {
+          const rLbl = document.createElement('label');
+          rLbl.className = 'sbb-radio-label';
+          const inp = document.createElement('input');
+          inp.type = 'radio';
+          inp.name = `sbb-rad-${sid}-${key}`;
+          inp.value = o.value;
+          inp.id = `${inputId}-${oi}`;
+          if (String(saved) === o.value) inp.checked = true;
+          rLbl.appendChild(inp);
+          const span = document.createElement('span');
+          span.textContent = o.label;
+          rLbl.appendChild(span);
+          row.appendChild(rLbl);
+        });
+        group.appendChild(row);
+      } else if (type === 'select' || type === 'dropdown') {
+        const sel = document.createElement('select');
+        sel.id = inputId;
+        sel.className = 'sbb-styled-input';
+        const ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = `-- Select ${label} --`;
+        sel.appendChild(ph);
+
+        parseFieldOptions(field.values).forEach((o) => {
+          const opt = document.createElement('option');
+          opt.value = o.value;
+          opt.textContent = o.label;
+          if (String(saved) === o.value) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.dataset.sbbIntakeKey = key;
+        sel.dataset.sbbMandatory = mandatory ? '1' : '0';
+        sel.dataset.sbbLabel = label;
+        group.appendChild(sel);
+      } else if (type === 'textarea') {
+        const ta = document.createElement('textarea');
+        ta.id = inputId;
+        ta.className = 'sbb-styled-input';
+        ta.rows = 3;
+        ta.placeholder = `Enter ${label.toLowerCase()}`;
+        ta.value = saved;
+        ta.dataset.sbbIntakeKey = key;
+        ta.dataset.sbbMandatory = mandatory ? '1' : '0';
+        ta.dataset.sbbLabel = label;
+        group.appendChild(ta);
+      } else {
+        const inp = document.createElement('input');
+        inp.id = inputId;
+        inp.className = 'sbb-styled-input';
+        inp.type = type === 'digits' || type === 'number'
+          ? 'number'
+          : (type === 'date' ? 'date' : (type === 'email' ? 'email' : (type === 'tel' || type === 'phone' ? 'tel' : 'text')));
+        if (inp.type !== 'date') {
+          inp.placeholder = `Enter ${label.toLowerCase()}`;
+        }
+        inp.value = saved;
+        inp.dataset.sbbIntakeKey = key;
+        inp.dataset.sbbMandatory = mandatory ? '1' : '0';
+        inp.dataset.sbbLabel = label;
+        group.appendChild(inp);
+      }
+
+      fieldsGridEl.appendChild(group);
+    });
+
+    if (checkboxFields.length) {
+      step2LayoutEl.classList.add('has-terms');
+      termsCardEl.hidden = false;
+      const anyReq = checkboxFields.some((c) => c.mandatory);
+      const title = staticTermsTitle || 'Terms & Agreements';
+      const allChecked = checkboxFields.every((c) => state.additionalFields[c.key] === '1');
+
+      dynamicTermsEl.innerHTML = `
+        <label class="sbb-master-checkbox-label" data-sbb-master-wrap>
+          <input type="checkbox" data-sbb-master-cb ${allChecked ? 'checked' : ''} data-sbb-master-req="${anyReq ? '1' : '0'}" />
+          <span class="sbb-custom-cb"></span>
+          <span class="sbb-terms-title">${escapeHtml(title)}${anyReq ? ' *' : ''}</span>
+        </label>
+        <ul class="sbb-terms-points">
+          ${checkboxFields.map((c) => `<li>${escapeHtml(c.label.replace(/\s*\*+\s*$/, ''))}${c.mandatory ? ' *' : ''}</li>`).join('')}
+        </ul>`;
+      dynamicTermsEl._checkboxKeys = checkboxFields.map((c) => c.key);
+    } else {
+      step2LayoutEl.classList.remove('has-terms');
+      termsCardEl.hidden = true;
+      dynamicTermsEl._checkboxKeys = [];
+    }
+  }
+
+  function clearStep2Errors() {
+    root.querySelectorAll('.sbb-field-err').forEach((e) => e.remove());
+    root.querySelectorAll('.sbb-error-border').forEach((e) => e.classList.remove('sbb-error-border'));
+  }
+
+  function markFieldErr(el, msg) {
+    el.classList.add('sbb-error-border');
+    const div = document.createElement('div');
+    div.className = 'sbb-field-err';
+    div.textContent = msg;
+    el.parentNode.appendChild(div);
+  }
+
+  function computeTotals() {
+    const svc = state.selectedService;
+    const hasValidPrice = Boolean(svc && svc._hasValidPrice);
+    const base = hasValidPrice ? Number(svc._price) : null;
+    const currency = svc?._currency || state.paymentConfig.currency || 'USD';
+    const discount = hasValidPrice && state.appliedPromo ? Number(state.appliedPromo.discountAmount || 0) : 0;
+    const finalPrice = hasValidPrice ? Math.max(0, Number((base - discount).toFixed(2))) : null;
+    return {
+      hasValidPrice,
+      base,
+      discount,
+      finalPrice,
+      currency,
+      isFree: hasValidPrice && finalPrice === 0
+    };
+  }
+
+  function renderStep3() {
+    const svc = state.selectedService;
+    const totals = computeTotals();
+    const urlCategory = new URLSearchParams(window.location.search).get('category') || '';
+
+    sumTitleEl.textContent = svc?.name || 'Consultation';
+    const catLabel =
+      (Array.isArray(svc?._categories) && svc._categories[0]?.name) ||
+      svc?.category_name ||
+      urlCategory ||
+      (svc?._sessionType === 'online' ? 'Online' : 'In-Person');
+
+    sumLinesEl.innerHTML = `
+      <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryDate)}</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(state.selectedDate))}</span></div>
+      <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryTime)}</span><span class="sbb-summary-val">${escapeHtml(formatTimeAmPm(state.selectedTime))}${state.companyTimezone ? ` (${escapeHtml(state.companyTimezone.replace(/_/g, ' '))})` : ''}</span></div>
+      <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryProvider)}</span><span class="sbb-summary-val">${escapeHtml(state.selectedProvider?.name || '-')}</span></div>
+      <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryCategory)}</span><span class="sbb-summary-val">${escapeHtml(catLabel)}</span></div>
+      <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryPrice)}</span><span class="sbb-summary-val">${escapeHtml(formatMoney(totals.base, totals.currency, totals.hasValidPrice))}</span></div>
+      ${totals.discount > 0 ? `<div class="sbb-summary-line"><span class="sbb-summary-label">Voucher (${escapeHtml(state.appliedPromo.code)}):</span><span class="sbb-summary-val" style="color:#225c1c;">-${escapeHtml(formatMoney(totals.discount, totals.currency, true))}</span></div>` : ''}
+    `;
+
+    sumTotalEl.textContent = formatMoney(totals.finalPrice, totals.currency, totals.hasValidPrice);
+
+    if (!totals.hasValidPrice) {
+      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#fbeae5;border-color:#e6b4a8;color:#9e2412;">This service does not have a valid price configured and cannot be booked online.</div>`;
+      submitTextEl.textContent = copy.pay;
+      submitBtn.disabled = true;
+      return;
+    }
+
+    const stripeOk = Boolean(state.paymentConfig.providers?.stripe?.configured);
+    const paypalOk = Boolean(state.paymentConfig.providers?.paypal?.configured);
+    const gatewaysReady = stripeOk || paypalOk;
+
+    // Free consultations & 100% discount vouchers confirm directly without requiring a payment gateway
+    if (totals.isFree) {
+      state.selectedGateway = 'free';
+      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;">No payment required. Click below to confirm your appointment.</div>`;
+      submitTextEl.textContent = copy.confirmFree;
+      submitBtn.disabled = false;
+      return;
+    }
+
+    // Paid consultations require at least one configured payment gateway
+    if (!gatewaysReady) {
+      state.selectedGateway = null;
+      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice">${escapeHtml(copy.paymentUnavailable)}</div>`;
+      submitTextEl.textContent = copy.pay;
+      submitBtn.disabled = true;
+      return;
+    }
+
+    if (!state.selectedGateway || (state.selectedGateway === 'stripe' && !stripeOk) || (state.selectedGateway === 'paypal' && !paypalOk) || state.selectedGateway === 'free') {
+      state.selectedGateway = stripeOk ? 'stripe' : 'paypal';
+    }
+
+    const cards = [];
+    if (stripeOk) {
+      const sel = state.selectedGateway === 'stripe';
+      cards.push(`
+        <label class="sbb-gateway-card${sel ? ' selected' : ''}" data-sbb-gw-card="stripe">
+          <input type="radio" name="sbbGw-${escapeHtml(sid)}" value="stripe" ${sel ? 'checked' : ''} />
+          <span class="sbb-gateway-box">
+            <span class="sbb-gateway-check" aria-hidden="true">${GATEWAY_SVGS.check}</span>
+            <span class="sbb-gateway-logo">${GATEWAY_SVGS.stripeLogo}</span>
+            <span class="sbb-card-brands" aria-label="Supported cards: Mastercard, Visa, American Express, Discover">${GATEWAY_SVGS.cardBrands}</span>
+          </span>
+          <span class="sbb-gateway-caption">Stripe</span>
+        </label>`);
+    }
+    if (paypalOk) {
+      const sel = state.selectedGateway === 'paypal';
+      cards.push(`
+        <label class="sbb-gateway-card${sel ? ' selected' : ''}" data-sbb-gw-card="paypal">
+          <input type="radio" name="sbbGw-${escapeHtml(sid)}" value="paypal" ${sel ? 'checked' : ''} />
+          <span class="sbb-gateway-box">
+            <span class="sbb-gateway-check" aria-hidden="true">${GATEWAY_SVGS.check}</span>
+            <span class="sbb-gateway-logo">${GATEWAY_SVGS.paypalLogo}</span>
+            <span class="sbb-card-brands" aria-label="Supported cards: Mastercard, Visa, American Express, Discover">${GATEWAY_SVGS.cardBrands}</span>
+          </span>
+          <span class="sbb-gateway-caption">PayPal</span>
+        </label>`);
+    }
+
+    const singleClass = cards.length === 1 ? ' is-single' : '';
+    gatewayAreaEl.innerHTML = `
+      <div class="sbb-pay-method-heading">Payment method</div>
+      <div class="sbb-gateway-cards${singleClass}" role="radiogroup" aria-label="Payment method">${cards.join('')}</div>`;
+
+    gatewayAreaEl.querySelectorAll('input[type="radio"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        state.selectedGateway = r.value;
+        resetIdempotencyKey();
+        gatewayAreaEl.querySelectorAll('.sbb-gateway-card').forEach((lbl) => {
+          lbl.classList.toggle('selected', lbl.querySelector('input').checked);
+        });
+      });
+    });
+
+    submitTextEl.textContent = copy.pay;
+    submitBtn.disabled = state.isSubmitting;
+  }
+
+  async function selectService(svc) {
+    state.selectedService = svc;
+    state.selectedProvider = null;
+    state.selectedDate = null;
+    state.selectedTime = null;
+    state.appliedPromo = null;
+    if (promoInput) promoInput.value = '';
+    if (promoMsgEl) promoMsgEl.hidden = true;
+    renderServiceBar();
+    updateStep1Cta();
+
+    try {
+      const [perfRes, intakeRes] = await Promise.all([
+        fetch(`${proxyBase}/performers?serviceId=${encodeURIComponent(svc.id)}`, { headers: { Accept: 'application/json' }, cache: 'no-store' }),
+        fetch(`${proxyBase}/intake-forms?serviceId=${encodeURIComponent(svc.id)}`, { headers: { Accept: 'application/json' }, cache: 'no-store' })
+      ]);
+      const perfJson = await parseJsonSafely(perfRes, 'performers');
+      if (!perfRes.ok || !perfJson || !perfJson.success) throw new Error((perfJson && perfJson.error) || 'Failed to load providers.');
+      const rawPerf = perfJson.data || {};
+      state.performers = Array.isArray(rawPerf) ? rawPerf : Object.values(rawPerf);
+
+      const intakeJson = (await parseJsonSafely(intakeRes, 'intake-forms')) || { data: [] };
+      state.intakeFields = Array.isArray(intakeJson.data) ? intakeJson.data : [];
+      renderIntakeForms();
+
+      if (!state.performers.length) {
+        showAlert('warn', 'No providers are currently assigned to this consultation.');
+        return;
+      }
+
+      const urlPerfId = new URLSearchParams(window.location.search).get('performer_id');
+      const chosen = state.performers.find((p) => String(p.id) === String(urlPerfId)) || state.performers[0];
+      await selectProvider(chosen);
+    } catch (err) {
+      showAlert('err', err.message);
+    }
+  }
+
+  // Navigation & Events
+  root.querySelector('[data-sbb-top-back]').addEventListener('click', () => {
+    if (state.step === 3) goToStep(2);
+    else if (state.step === 2) goToStep(1);
+    else if (backUrl) window.location.href = backUrl;
+    else if (window.history.length > 1) window.history.back();
+  });
+
+  prevMonthBtn.addEventListener('click', () => {
+    if (prevMonthBtn.disabled) return;
+    state.calMonth -= 1;
+    if (state.calMonth < 1) { state.calMonth = 12; state.calYear -= 1; }
+    loadCalendarMonth();
+  });
+  nextMonthBtn.addEventListener('click', () => {
+    state.calMonth += 1;
+    if (state.calMonth > 12) { state.calMonth = 1; state.calYear += 1; }
+    loadCalendarMonth();
+  });
+
+  toStep2Btn.addEventListener('click', () => {
+    if (!toStep2Btn.disabled) goToStep(2);
+  });
+
+  toStep3Btn.addEventListener('click', () => {
+    clearStep2Errors();
+    showAlert(null, '');
+    let ok = true;
+
+    const nameInput = regForm.querySelector('[name="fullName"]');
+    const emailInput = regForm.querySelector('[name="email"]');
+    const phoneInput = regForm.querySelector('[name="phone"]');
+
+    if (!nameInput.value.trim()) { markFieldErr(nameInput, 'Full Name is required'); ok = false; }
+    if (!emailInput.value.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailInput.value.trim())) { markFieldErr(emailInput, 'Please enter a valid email address'); ok = false; }
+    if (phoneRequired && phoneInput.value.replace(/\D/g, '').length < 7) { markFieldErr(phoneInput, 'Please enter a valid phone number'); ok = false; }
+
+    const collected = {};
+    fieldsGridEl.querySelectorAll('[data-sbb-intake-key]').forEach((el) => {
+      const key = el.dataset.sbbIntakeKey;
+      const val = el.value.trim();
+      if (el.dataset.sbbMandatory === '1' && !val) {
+        markFieldErr(el, `${el.dataset.sbbLabel || 'This field'} is required`);
+        ok = false;
+      }
+      if (val !== '') collected[key] = val;
+    });
+
+    fieldsGridEl.querySelectorAll('[data-sbb-intake-radio-key]').forEach((row) => {
+      const key = row.dataset.sbbIntakeRadioKey;
+      const checked = row.querySelector('input[type="radio"]:checked');
+      const val = checked ? checked.value.trim() : '';
+      if (row.dataset.sbbMandatory === '1' && !val) {
+        markFieldErr(row, `${row.dataset.sbbLabel || 'This field'} is required`);
+        ok = false;
+      }
+      if (val !== '') collected[key] = val;
+    });
+
+    const masterCb = dynamicTermsEl.querySelector('[data-sbb-master-cb]');
+    if (masterCb) {
+      if (masterCb.dataset.sbbMasterReq === '1' && !masterCb.checked) {
+        const wrap = dynamicTermsEl.querySelector('[data-sbb-master-wrap]');
+        wrap.classList.add('sbb-error-border');
+        const err = document.createElement('div');
+        err.className = 'sbb-field-err';
+        err.textContent = 'You must accept the terms to continue.';
+        wrap.parentNode.insertBefore(err, wrap.nextSibling);
+        ok = false;
+      }
+      (dynamicTermsEl._checkboxKeys || []).forEach((k) => {
+        collected[k] = masterCb.checked ? '1' : '0';
+      });
+    }
+
+    if (!ok) {
+      const firstErr = root.querySelector('.sbb-field-err');
+      if (firstErr) firstErr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    state.clientData = {
+      name: nameInput.value.trim(),
+      email: emailInput.value.trim(),
+      phone: phoneInput.value.trim()
+    };
+    state.additionalFields = collected;
+    goToStep(3);
+  });
+
+  if (enablePromo && promoApplyBtn && promoInput) {
+    promoApplyBtn.addEventListener('click', async () => {
+      const code = promoInput.value.trim();
+      if (!code) {
+        state.appliedPromo = null;
+        promoMsgEl.hidden = true;
+        renderStep3();
+        return;
+      }
+      promoApplyBtn.disabled = true;
+      try {
+        const qs = new URLSearchParams({ code, serviceId: String(state.selectedService.id) });
+        const res = await fetch(`${proxyBase}/validate-promo?${qs.toString()}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+        const json = await parseJsonSafely(res, 'validate-promo');
+        if (!res.ok || !json || !json.success) {
+          state.appliedPromo = null;
+          resetIdempotencyKey();
+          promoMsgEl.style.color = '#9e2412';
+          promoMsgEl.textContent = (json && json.error) || 'Unable to validate voucher code right now.';
+          promoMsgEl.hidden = false;
+        } else if (json.discount) {
+          state.appliedPromo = json.discount;
+          resetIdempotencyKey();
+          promoMsgEl.style.color = '#225c1c';
+          promoMsgEl.innerHTML = `Promo <strong>${escapeHtml(json.discount.code)}</strong> applied! <button type="button" style="background:none;border:0;color:#9e2412;text-decoration:underline;cursor:pointer;margin-left:6px;" data-sbb-rm-promo>Remove</button>`;
+          promoMsgEl.hidden = false;
+          const rm = promoMsgEl.querySelector('[data-sbb-rm-promo]');
+          if (rm) rm.addEventListener('click', () => { state.appliedPromo = null; resetIdempotencyKey(); promoInput.value = ''; promoMsgEl.hidden = true; renderStep3(); });
+        } else {
+          resetIdempotencyKey();
+          promoMsgEl.style.color = '#225c1c';
+          promoMsgEl.textContent = 'Promo code verified. Discount will apply at checkout.';
+          promoMsgEl.hidden = false;
+        }
+        renderStep3();
+      } catch (err) {
+        promoMsgEl.style.color = '#9e2412';
+        promoMsgEl.textContent = 'Unable to validate voucher code right now. Please try again.';
+        promoMsgEl.hidden = false;
+      } finally {
+        promoApplyBtn.disabled = false;
+      }
+    });
+  }
+
+  const submitIconEl = submitBtn.querySelector('.sbb-btn-icon');
+  const defaultSubmitIconHtml = submitIconEl ? submitIconEl.innerHTML : '';
+
+  function setSubmitLoading(loading, labelText) {
+    state.isSubmitting = loading;
+    submitBtn.disabled = loading;
+    if (labelText) submitTextEl.textContent = labelText;
+    if (submitIconEl) {
+      submitIconEl.innerHTML = loading ? '<span class="sbb-spinner" aria-hidden="true"></span>' : defaultSubmitIconHtml;
+    }
+  }
+
+  // Reset button state if user clicks browser Back from Stripe/PayPal Checkout (bfcache)
+  // Keep state.idempotencyKey intact so clicking Proceed again reuses the active checkout session
+  // instead of creating a duplicate pending booking (cancel callback releases it when explicitly cancelled).
+  window.addEventListener('pageshow', (evt) => {
+    if (evt.persisted && state.step === 3) {
+      const totals = computeTotals();
+      setSubmitLoading(false, totals.isFree ? copy.confirmFree : copy.pay);
+    }
+  });
+
+  submitBtn.addEventListener('click', async () => {
+    if (state.isSubmitting) return;
+    showAlert(null, '');
+    const totals = computeTotals();
+    const stripeOk = Boolean(state.paymentConfig.providers?.stripe?.configured);
+    const paypalOk = Boolean(state.paymentConfig.providers?.paypal?.configured);
+
+    if (!totals.hasValidPrice) {
+      showAlert('err', 'This service does not have a valid price configured.');
+      return;
+    }
+    if (!totals.isFree && !stripeOk && !paypalOk) {
+      showAlert('warn', copy.paymentUnavailable);
+      return;
+    }
+
+    const chosenProvider = totals.isFree
+      ? 'free'
+      : (state.selectedGateway === 'paypal' && paypalOk
+        ? 'paypal'
+        : (stripeOk ? 'stripe' : 'paypal'));
+
+    if (!state.idempotencyKey) resetIdempotencyKey();
+
+    const payload = {
+      eventId: String(state.selectedService.id),
+      serviceTitle: String(state.selectedService.name || ''),
+      unitId: String(state.selectedProvider.id),
+      date: state.selectedDate,
+      time: state.selectedTime,
+      count: 1,
+      clientData: state.clientData,
+      additionalFields: state.additionalFields,
+      couponCode: state.appliedPromo ? state.appliedPromo.code : '',
+      paymentProvider: chosenProvider,
+      idempotencyKey: state.idempotencyKey
+    };
+
+    const origText = submitTextEl.textContent;
+    const loadingText = totals.isFree
+      ? 'Confirming booking...'
+      : (chosenProvider === 'paypal' ? 'Redirecting to PayPal...' : 'Redirecting to Stripe...');
+    setSubmitLoading(true, loadingText);
+
+    let redirecting = false;
+    try {
+      const res = await fetch(`${proxyBase}/book`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      const json = await parseJsonSafely(res, 'book');
+      if (!json) {
+        throw new Error('Unable to connect to the payment service right now. Please try again shortly.');
+      }
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Could not process your booking. Please try again.');
+      }
+
+      if (json.provider === 'free' && json.confirmed) {
+        if (json.redirectUrl) {
+          redirecting = true;
+          window.location.href = json.redirectUrl;
+          return;
+        }
+        confirmCardEl.innerHTML = `
+          <div style="font-size:40px;color:#225c1c;margin-bottom:8px;">&#10003;</div>
+          <h2 style="margin:0 0 10px;">Booking Confirmed!</h2>
+          <p style="color:#7d6b61;margin:0 0 18px;">A confirmation email has been sent to <strong>${escapeHtml(state.clientData.email)}</strong>.</p>
+          <div style="display:inline-block;background:#FAEAD7;border:1px solid #D3A670;padding:10px 18px;border-radius:10px;font-weight:700;margin-bottom:14px;">
+            Reference: #${escapeHtml(json.bookingCode || json.bookingId)}
+          </div>
+          <div style="font-size:14.5px;color:#423430;">
+            ${escapeHtml(state.selectedService.name)} &bull; ${escapeHtml(formatDateLong(state.selectedDate))} at ${escapeHtml(formatTimeAmPm(state.selectedTime))}
+          </div>`;
+        goToStep(4);
+        return;
+      }
+
+      if (json.paymentUrl) {
+        redirecting = true;
+        window.location.href = json.paymentUrl;
+        return;
+      }
+      throw new Error('Checkout URL was not returned. Please try again.');
+    } catch (err) {
+      showAlert('err', err.message);
+    } finally {
+      if (!redirecting && state.step === 3) {
+        const keepLocked = alertEl.textContent.includes('contact support');
+        setSubmitLoading(false, origText);
+        if (keepLocked) submitBtn.disabled = true;
+      }
+    }
+  });
+
+  async function init() {
+    renderWeekdayHeaders();
+    regForm.querySelector('[name="fullName"]').value = state.clientData.name;
+    regForm.querySelector('[name="email"]').value = state.clientData.email;
+    regForm.querySelector('[name="phone"]').value = state.clientData.phone;
+
+    const params = new URLSearchParams(window.location.search);
+    const reqServiceId = params.get('service_id') || params.get('serviceId') || '';
+    if (params.get('cancelled') === '1') {
+      showAlert('warn', 'Your previous payment was cancelled and the temporary slot reservation has been released. You can choose a time and try again.');
+    } else if (params.get('payment_error')) {
+      showAlert('err', 'Your payment could not be completed. No charge was finalized—please try again or select another payment method.');
+    }
+
+    try {
+      const [svcRes, payRes, companyRes] = await Promise.all([
+        fetch(`${proxyBase}/services`, { headers: { Accept: 'application/json' }, cache: 'no-store' }),
+        fetch(`${proxyBase}/payment-methods-check`, { headers: { Accept: 'application/json' }, cache: 'no-store' }),
+        fetch(`${proxyBase}/company-info`, { headers: { Accept: 'application/json' }, cache: 'no-store' }).catch(() => null)
+      ]);
+      const svcJson = await parseJsonSafely(svcRes, 'services');
+      if (!svcRes.ok || !svcJson || !svcJson.success) throw new Error((svcJson && svcJson.error) || 'Could not load consultation services.');
+
+      const payJson = await parseJsonSafely(payRes, 'payment-methods-check');
+      if (payJson && payJson.success) {
+        state.paymentConfig = {
+          currency: payJson.currency || 'USD',
+          anyConfigured: Boolean(payJson.anyConfigured || payJson.providers?.stripe?.configured || payJson.providers?.paypal?.configured),
+          providers: payJson.providers || state.paymentConfig.providers
+        };
+      }
+
+      const companyJson = companyRes && companyRes.ok ? await parseJsonSafely(companyRes, 'company-info') : null;
+      const detectedTz = companyJson?.timezone || companyJson?.data?.timezone || svcJson.timezone || payJson?.timezone || '';
+      if (detectedTz) {
+        startCompanyTimezoneClock(String(detectedTz).trim());
+      }
+
+      const raw = svcJson.data || {};
+      const list = (Array.isArray(raw) ? raw : Object.values(raw))
+        .filter((s) => s && String(s.is_active) !== '0' && String(s.is_public) !== '0' && String(s.is_visible) !== '0');
+
+      list.forEach((s) => {
+        const parsed = parseStrictPrice(s);
+        state.servicesMap[String(s.id)] = {
+          ...s,
+          _price: parsed.value,
+          _hasValidPrice: parsed.valid,
+          _isFree: parsed.valid && parsed.value === 0,
+          _currency: s._currency || s.currency || state.paymentConfig.currency,
+          _sessionType: resolveSessionType(s),
+          _resolvedImage: resolveImageUrl(s)
+        };
+      });
+
+      if (reqServiceId && state.servicesMap[String(reqServiceId)]) {
+        servicePickerEl.hidden = true;
+        await selectService(state.servicesMap[String(reqServiceId)]);
+      } else if (list.length) {
+        servicePickerEl.hidden = false;
+        serviceSelectEl.innerHTML = list.map((s) => {
+          const item = state.servicesMap[String(s.id)];
+          return `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} — ${escapeHtml(formatMoney(item._price, item._currency, item._hasValidPrice))}</option>`;
+        }).join('');
+        serviceSelectEl.addEventListener('change', () => {
+          if (state.servicesMap[serviceSelectEl.value]) selectService(state.servicesMap[serviceSelectEl.value]);
+        });
+        await selectService(state.servicesMap[String(list[0].id)]);
+      } else {
+        showAlert('warn', 'No active consultations found.');
+      }
+    } catch (err) {
+      showAlert('err', err.message);
+    }
+  }
+
+  init();
+})();
+</script>
+
+{% schema %}
+{
+  "name": "SimplyBook Booking Page",
+  "tag": "section",
+  "class": "simplybook-booking-section",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Header & Branding"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_logo",
+      "label": "Show Header Logo",
+      "default": true
+    },
+    {
+      "type": "image_picker",
+      "id": "logo",
+      "label": "Logo Image"
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "label": "Booking Title",
+      "default": "Registration & Booking"
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "label": "Booking Subtitle",
+      "default": "Complete your consultation booking in one place."
+    },
+    {
+      "type": "text",
+      "id": "payment_title",
+      "label": "Payment Step Title",
+      "default": "Payment & Confirmation"
+    },
+    {
+      "type": "text",
+      "id": "payment_subtitle",
+      "label": "Payment Step Subtitle",
+      "default": "Select your payment method to complete your booking."
+    },
+    {
+      "type": "header",
+      "content": "App Proxy & Navigation"
+    },
+    {
+      "type": "text",
+      "id": "proxy_base_path",
+      "label": "App Proxy Base Path",
+      "default": "/apps/booking"
+    },
+    {
+      "type": "url",
+      "id": "back_page_url",
+      "label": "Back Page URL",
+      "info": "Link back to your consultations listing page."
+    },
+    {
+      "type": "text",
+      "id": "date_locale",
+      "label": "Date & Currency Locale",
+      "info": "Optional. Leave blank to use the store language automatically (e.g. en-US, de-DE)."
+    },
+    {
+      "type": "header",
+      "content": "Booking Features"
+    },
+    {
+      "type": "checkbox",
+      "id": "enable_promo_codes",
+      "label": "Enable Promo Code Input",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "require_phone",
+      "label": "Require Phone Number",
+      "default": true
+    },
+    {
+      "type": "text",
+      "id": "payment_unavailable_message",
+      "label": "Payment Pending Notice",
+      "default": "Online payment is currently unavailable. Please check back shortly or contact us to complete your booking."
+    },
+    {
+      "type": "header",
+      "content": "Customizable Labels"
+    },
+    {
+      "type": "text",
+      "id": "label_select_provider",
+      "label": "Provider Label",
+      "default": "Select Provider"
+    },
+    {
+      "type": "text",
+      "id": "label_your_details",
+      "label": "Step 2 Form Heading",
+      "default": "Your Details"
+    },
+    {
+      "type": "text",
+      "id": "label_select_date",
+      "label": "Date Panel Heading",
+      "default": "Select Date"
+    },
+    {
+      "type": "text",
+      "id": "label_select_time",
+      "label": "Time Panel Heading",
+      "default": "Select a Time"
+    },
+    {
+      "type": "text",
+      "id": "label_select_date_hint",
+      "label": "Empty Date Prompt",
+      "default": "Please select a date first"
+    },
+    {
+      "type": "text",
+      "id": "label_unavailable",
+      "label": "Legend: Unavailable",
+      "default": "Unavailable"
+    },
+    {
+      "type": "text",
+      "id": "label_available",
+      "label": "Legend: Available",
+      "default": "Available"
+    },
+    {
+      "type": "text",
+      "id": "label_selected",
+      "label": "Legend: Selected",
+      "default": "Selected"
+    },
+    {
+      "type": "text",
+      "id": "label_continue",
+      "label": "Continue Button Label",
+      "default": "Continue"
+    },
+    {
+      "type": "text",
+      "id": "label_promo",
+      "label": "Voucher Code Label",
+      "default": "Do you have a voucher code? Enter it here."
+    },
+    {
+      "type": "text",
+      "id": "label_promo_placeholder",
+      "label": "Voucher Placeholder",
+      "default": "Voucher code"
+    },
+    {
+      "type": "text",
+      "id": "label_promo_btn",
+      "label": "Voucher Apply Label",
+      "default": "Apply voucher"
+    },
+    {
+      "type": "text",
+      "id": "label_summary_date",
+      "label": "Summary: Date Label",
+      "default": "Date:"
+    },
+    {
+      "type": "text",
+      "id": "label_summary_time",
+      "label": "Summary: Time Label",
+      "default": "Time:"
+    },
+    {
+      "type": "text",
+      "id": "label_summary_provider",
+      "label": "Summary: Provider Label",
+      "default": "Responsible Vaidya:"
+    },
+    {
+      "type": "text",
+      "id": "label_summary_category",
+      "label": "Summary: Category Label",
+      "default": "Category:"
+    },
+    {
+      "type": "text",
+      "id": "label_summary_price",
+      "label": "Summary: Price Label",
+      "default": "Price:"
+    },
+    {
+      "type": "text",
+      "id": "label_total",
+      "label": "Total Label",
+      "default": "Total amount:"
+    },
+    {
+      "type": "text",
+      "id": "label_pay",
+      "label": "Pay Button Label",
+      "default": "Proceed to payment"
+    },
+    {
+      "type": "text",
+      "id": "label_confirm_free",
+      "label": "Free Confirm Label",
+      "default": "Confirm Booking"
+    },
+    {
+      "type": "text",
+      "id": "label_free",
+      "label": "Free Label",
+      "default": "Free"
+    },
+    {
+      "type": "text",
+      "id": "label_minutes",
+      "label": "Minutes Label",
+      "default": "Minutes"
+    },
+    {
+      "type": "header",
+      "content": "Styling"
+    },
+    {
+      "type": "color",
+      "id": "page_bg_color",
+      "label": "Outer Page Background",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "background_color",
+      "label": "Container Background",
+      "default": "#FEF8F1"
+    },
+    {
+      "type": "color",
+      "id": "primary_color",
+      "label": "Primary Color",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "accent_color",
+      "label": "Accent Color",
+      "default": "#b68448"
+    },
+    {
+      "type": "color",
+      "id": "muted_color",
+      "label": "Muted Text Color",
+      "default": "#93817B"
+    },
+    {
+      "type": "color",
+      "id": "input_bg",
+      "label": "Input & Card Background",
+      "default": "#FAEAD7"
+    },
+    {
+      "type": "color",
+      "id": "input_border",
+      "label": "Card & Input Border",
+      "default": "#D3A670"
+    },
+    {
+      "type": "color",
+      "id": "arrow_bg",
+      "label": "Button Arrow Accent",
+      "default": "#584843"
+    },
+    {
+      "type": "color",
+      "id": "disabled_day",
+      "label": "Disabled Calendar Day",
+      "default": "#CCCCCC"
+    },
+    {
+      "type": "range",
+      "id": "padding_top",
+      "label": "Top Padding",
+      "min": 16,
+      "max": 100,
+      "step": 4,
+      "unit": "px",
+      "default": 40
+    },
+    {
+      "type": "range",
+      "id": "padding_bottom",
+      "label": "Bottom Padding",
+      "min": 16,
+      "max": 100,
+      "step": 4,
+      "unit": "px",
+      "default": 52
+    }
+  ],
+  "presets": [
+    {
+      "name": "SimplyBook Booking Page"
+    }
+  ]
+}
+{% endschema %}

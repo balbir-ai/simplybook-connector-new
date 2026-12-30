@@ -45,3 +45,19 @@ CREATE TABLE IF NOT EXISTS processed_payments (
 
 CREATE INDEX IF NOT EXISTS idx_processed_payments_shop
     ON processed_payments (shop);
+
+CREATE TABLE IF NOT EXISTS booking_attempts (
+    attempt_key TEXT PRIMARY KEY,
+    shop TEXT NOT NULL,
+    status TEXT NOT NULL,
+    booking_id TEXT,
+    response_json JSONB,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_booking_attempts_expires
+    ON booking_attempts (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_booking_attempts_shop_booking
+    ON booking_attempts (shop, booking_id);

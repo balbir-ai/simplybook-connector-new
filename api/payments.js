@@ -63,25 +63,51 @@ function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail }) {
     }).slice(0, 127);
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set([
+    'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga',
+    'pyg', 'rwf', 'ugx', 'vnd', 'vuv', 'xaf', 'xof', 'xpf'
+]);
+
+function toStripeUnitAmount(amountValue, currencyLower) {
+    const parsed = parseFloat(amountValue);
+    if (ZERO_DECIMAL_CURRENCIES.has(currencyLower)) {
+        return Math.round(parsed);
+    }
+    return Math.round(parsed * 100);
+}
+
 async function createStripeCheckoutSession(storeConfig, {
     amountValue,
+    currency: overrideCurrency,
     title,
     bookingRef,
     clientName,
     clientEmail,
     bookingId,
     bookingHash,
+    attemptKey,
     shop,
     successUrl,
     cancelUrl
 }) {
     const stripe = getStripeClient(storeConfig);
-    const unitAmount = Math.round(parseFloat(amountValue) * 100);
-    const currency = (storeConfig?.currency || 'EUR').toLowerCase();
+    const currency = (overrideCurrency || storeConfig?.currency || 'EUR').toLowerCase();
+    const unitAmount = toStripeUnitAmount(amountValue, currency);
+    const metadata = {
+        shop: String(shop || ''),
+        booking_id: String(bookingId),
+        booking_hash: String(bookingHash),
+        booking_code: String(bookingRef || ''),
+        client_email: String(clientEmail || ''),
+        ...(attemptKey ? { attempt_key: String(attemptKey).slice(0, 500) } : {})
+    };
+
+    const expiresAt = Math.floor(Date.now() / 1000) + 30 * 60;
 
     const session = await stripe.checkout.sessions.create({
         payment_method_types: ['card'],
         mode: 'payment',
+        expires_at: expiresAt,
         customer_email: clientEmail || undefined,
         line_items: [
             {
@@ -96,12 +122,8 @@ async function createStripeCheckoutSession(storeConfig, {
                 quantity: 1
             }
         ],
-        metadata: {
-            shop: String(shop || ''),
-            booking_id: String(bookingId),
-            booking_hash: String(bookingHash),
-            client_email: String(clientEmail || '')
-        },
+        metadata,
+        payment_intent_data: { metadata },
         success_url: successUrl,
         cancel_url: cancelUrl
     });
@@ -111,6 +133,11 @@ async function createStripeCheckoutSession(storeConfig, {
         paymentUrl: session.url,
         sessionId: session.id
     };
+}
+
+async function retrieveStripeCheckoutSession(storeConfig, sessionId) {
+    const stripe = getStripeClient(storeConfig);
+    return stripe.checkout.sessions.retrieve(sessionId);
 }
 
 function constructStripeWebhookEvent(storeConfig, rawBody, signature) {
@@ -124,6 +151,7 @@ function constructStripeWebhookEvent(storeConfig, rawBody, signature) {
 
 async function createPayPalOrder(storeConfig, {
     amountValue,
+    currency: overrideCurrency,
     title,
     bookingRef,
     clientName,
@@ -135,7 +163,10 @@ async function createPayPalOrder(storeConfig, {
     cancelUrl
 }) {
     const accessToken = await getPayPalAccessToken(storeConfig);
-    const currencyCode = (storeConfig?.currency || 'EUR').toUpperCase();
+    const currencyCode = (overrideCurrency || storeConfig?.currency || 'EUR').toUpperCase();
+    const formattedAmount = ZERO_DECIMAL_CURRENCIES.has(currencyCode.toLowerCase())
+        ? String(Math.round(parseFloat(amountValue)))
+        : parseFloat(amountValue).toFixed(2);
     const customId = buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail });
 
     const response = await axios.post(
@@ -144,12 +175,12 @@ async function createPayPalOrder(storeConfig, {
             intent: 'CAPTURE',
             purchase_units: [
                 {
-                    reference_id: String(bookingRef),
+                    reference_id: String(bookingRef).slice(0, 256),
                     description: `${title} - ${clientName || 'Client'} (#${bookingRef})`.slice(0, 127),
                     custom_id: customId,
                     amount: {
                         currency_code: currencyCode,
-                        value: amountValue
+                        value: formattedAmount
                     }
                 }
             ],
@@ -185,6 +216,22 @@ async function capturePayPalOrder(storeConfig, orderId) {
     const response = await axios.post(
         `${getPayPalBaseUrl(storeConfig)}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,
         {},
+        {
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json'
+            },
+            timeout: 10000
+        }
+    );
+
+    return response.data;
+}
+
+async function getPayPalOrder(storeConfig, orderId) {
+    const accessToken = await getPayPalAccessToken(storeConfig);
+    const response = await axios.get(
+        `${getPayPalBaseUrl(storeConfig)}/v2/checkout/orders/${encodeURIComponent(orderId)}`,
         {
             headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -258,9 +305,11 @@ function getPaymentProvidersStatus(storeConfig) {
 
 module.exports = {
     createStripeCheckoutSession,
+    retrieveStripeCheckoutSession,
     constructStripeWebhookEvent,
     createPayPalOrder,
     capturePayPalOrder,
+    getPayPalOrder,
     verifyPayPalWebhook,
     getPayPalBaseUrl,
     getPaymentProvidersStatus

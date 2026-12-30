@@ -29,7 +29,7 @@ After installing the app on any Shopify store (`https://<HOST>/api/auth?shop=<st
   - Booking Success URL (defaults to `https://<shop>/pages/booking-success`)
   - Booking Cancel URL (defaults to `https://<shop>/pages/booking-cancel`)
   - Checkout Currency (3-letter ISO 4217 code, e.g. `EUR`, `USD`, `GBP`)
-  - SimplyBook Country Field Hash (optional; defaults to `af52b1079ef44e95cda69a8e74506899`)
+  - SimplyBook Country Field Hash (optional; auto-detected from each service's intake form when left blank)
 - **SimplyBook.me** *(secrets encrypted at rest)*:
   - Company Login
   - API Key
@@ -82,19 +82,29 @@ After installing the app on any Shopify store (`https://<HOST>/api/auth?shop=<st
 All requests to `https://<shop>/apps/booking/*` are automatically signed by Shopify and routed to `/proxy/*` with verified store isolation:
 
 - `GET /apps/booking/payment-methods-check` — Configured Stripe/PayPal status & currency for this store
-- `GET /apps/booking/services` — Services & merged location data
-- `GET /apps/booking/performers?serviceId=...` — Performers for a service
+- `GET /apps/booking/company-info` — SimplyBook company metadata, configured IANA `timezone`, and `currentDate` for live storefront timezone display
+- `GET /apps/booking/services` — Services enriched with `_imageUrl`, `_sessionType` (`online`/`in_person`), `_categories`, `_location`, `_isPackage`, `_price`, `_currency`, `_isFree` + top-level `categories`
+- `GET /apps/booking/categories` — Dynamic SimplyBook service categories (`getCategoriesList`)
+- `GET /apps/booking/performers?serviceId=...` — Performers for a service (with `_imageUrl`)
 - `GET /apps/booking/first-working-day?unitId=...` — First available working day
-- `GET /apps/booking/calendar?year=...&month=...&unitId=...` — Work calendar
-- `GET /apps/booking/slots?date=...&eventId=...&unitId=...` — Available time slots
-- `GET /apps/booking/intake-forms?serviceId=...` — Intake form fields
-- `GET /apps/booking/validate-promo?code=...` — Promo code validation
-- `POST /apps/booking/book` — Create SimplyBook booking and Stripe/PayPal checkout session
+- `GET /apps/booking/calendar?year=...&month=...&unitId=...&eventId=...` — Work calendar merged with monthly slot availability (`is_fully_booked`, `available_slots_count`, `slotsByDate`)
+- `GET /apps/booking/slots?date=...&eventId=...&unitId=...` — Available time slots (also supports `fromDate` & `toDate`)
+- `GET /apps/booking/intake-forms?serviceId=...` — Sorted dynamic intake form fields
+- `GET /apps/booking/validate-promo?code=...&serviceId=...` — Promo code validation with server-side discount breakdown
+- `POST /apps/booking/preview-booking` — Dry-run server validation (service, slot availability, intake forms, promo discount, totals) without creating an unpaid booking
+- `POST /apps/booking/book` — Authoritative server-side booking creation (auto-confirms free `$0` / 100%-discounted bookings; gates paid bookings on configured Stripe/PayPal before creating SimplyBook bookings)
+
+### Reusable Shopify Theme Sections (Standalone)
+Copy these two standalone sections into any Shopify theme's `sections/` folder:
+- `shopify-theme/sections/simplybook-consultations.liquid` — Consultation listing slider with configurable filter tabs & info modal
+- `shopify-theme/sections/simplybook-booking.liquid` — Separate appointment booking page (provider, calendar, AM/PM slots, live SimplyBook timezone clock, dynamic intake form, promo code, Stripe & PayPal card selection, payment & confirmation)
 
 ### Payment Webhooks & Callbacks (Store-Scoped)
-- `POST /api/webhook/stripe/:shop` — Stripe Checkout webhook (`checkout.session.completed`)
-- `POST /api/webhook/paypal/:shop` — PayPal webhook (`PAYMENT.CAPTURE.COMPLETED`)
-- `GET|POST /api/paypal/capture?shop=<shop>&token=<orderId>` — PayPal return capture & redirect
+- `POST /api/webhook/stripe/:shop` — Stripe Checkout webhook (`checkout.session.completed`, `checkout.session.expired`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`)
+- `GET /api/stripe/return?shop=<shop>&session_id=<sessionId>` — Stripe Checkout return verification, atomic booking confirmation, and redirect to `bookingSuccessUrl`
+- `POST /api/webhook/paypal/:shop` — PayPal webhook (`PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.DENIED`)
+- `GET|POST /api/paypal/capture?shop=<shop>&token=<orderId>` — PayPal return capture, atomic booking confirmation, and redirect to `bookingSuccessUrl`
+- `GET /api/payment/cancel?token=<signedToken>` — HMAC-signed cancel callback that cancels pending unpaid SimplyBook bookings, releases the slot/lock, and redirects to `bookingCancelUrl`
 
 ### Admin Settings & Health
 - `GET /` or `GET /app/settings` — Shopify App Settings UI (or Install page / JSON health check for non-HTML probes)

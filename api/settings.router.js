@@ -148,8 +148,8 @@ function renderSettingsPage(shop) {
             <input id="currency" name="currency" type="text" maxlength="3" placeholder="EUR" style="text-transform:uppercase;" />
           </div>
           <div class="field">
-            <label for="simplybookCountryFieldHash">SimplyBook Country Field Hash (Optional)</label>
-            <input id="simplybookCountryFieldHash" name="simplybookCountryFieldHash" type="text" placeholder="${escapeHtml(DEFAULT_COUNTRY_FIELD_HASH)}" />
+            <label for="simplybookCountryFieldHash">SimplyBook Country Field Hash (Optional — auto-detected if blank)</label>
+            <input id="simplybookCountryFieldHash" name="simplybookCountryFieldHash" type="text" placeholder="Leave blank for automatic intake field detection" />
           </div>
         </div>
       </div>
@@ -186,7 +186,7 @@ function renderSettingsPage(shop) {
 
       <div class="card">
         <h2>Stripe Payments (Per-Store)</h2>
-        <p class="desc">Configure this store's Stripe keys and register the store-specific webhook URL below in Stripe Dashboard (event: <code>checkout.session.completed</code>).</p>
+        <p class="desc">Configure this store's Stripe keys and register the store-specific webhook URL below in Stripe Dashboard (events: <code>checkout.session.completed</code>, <code>checkout.session.expired</code>, <code>checkout.session.async_payment_succeeded</code>, <code>checkout.session.async_payment_failed</code>).</p>
         <div class="grid">
           <div class="field">
             <label for="stripeSecretKey">Stripe Secret Key</label>
@@ -216,7 +216,7 @@ function renderSettingsPage(shop) {
 
       <div class="card">
         <h2>PayPal Payments (Per-Store)</h2>
-        <p class="desc">Configure this store's PayPal REST app credentials and register the store-specific webhook URL below in PayPal Developer Dashboard (event: <code>PAYMENT.CAPTURE.COMPLETED</code>).</p>
+        <p class="desc">Configure this store's PayPal REST app credentials and register the store-specific webhook URL below in PayPal Developer Dashboard (events: <code>PAYMENT.CAPTURE.COMPLETED</code>, <code>PAYMENT.CAPTURE.DENIED</code>).</p>
         <div class="grid">
           <div class="field">
             <label for="paypalMode">PayPal Mode</label>

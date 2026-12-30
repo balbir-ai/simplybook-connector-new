@@ -8,6 +8,7 @@ const CURRENCY_RE = /^[A-Z]{3}$/;
 
 const memoryStoreSettings = new Map();
 const memoryProcessedPayments = new Set();
+const memoryBookingAttempts = new Map();
 
 let pool = null;
 let schemaReadyPromise = null;
@@ -147,6 +148,25 @@ async function ensureSchema() {
                 CREATE INDEX IF NOT EXISTS idx_processed_payments_shop
                 ON processed_payments (shop);
             `);
+            await db.query(`
+                CREATE TABLE IF NOT EXISTS booking_attempts (
+                    attempt_key TEXT PRIMARY KEY,
+                    shop TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    booking_id TEXT,
+                    response_json JSONB,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            `);
+            await db.query(`
+                CREATE INDEX IF NOT EXISTS idx_booking_attempts_expires
+                ON booking_attempts (expires_at);
+            `);
+            await db.query(`
+                CREATE INDEX IF NOT EXISTS idx_booking_attempts_shop_booking
+                ON booking_attempts (shop, booking_id);
+            `);
         })().catch((err) => {
             schemaReadyPromise = null;
             throw err;
@@ -261,7 +281,7 @@ function getEnvFallbackSettings(shop) {
         simplybookCompanyLogin: (process.env.SIMPLYBOOK_COMPANY_LOGIN || '').trim(),
         simplybookApiKey: (process.env.SIMPLYBOOK_API_KEY || '').trim(),
         simplybookApiSecret: (process.env.SIMPLYBOOK_API_SECRET || '').trim(),
-        simplybookCountryFieldHash: (process.env.SIMPLYBOOK_COUNTRY_FIELD_HASH || DEFAULT_COUNTRY_FIELD_HASH).trim(),
+        simplybookCountryFieldHash: (process.env.SIMPLYBOOK_COUNTRY_FIELD_HASH || '').trim(),
         stripeSecretKey: (process.env.STRIPE_SECRET_KEY || '').trim(),
         stripeWebhookSecret: (process.env.STRIPE_WEBHOOK_SECRET || '').trim(),
         paypalClientId: (process.env.PAYPAL_CLIENT_ID || '').trim(),
@@ -288,7 +308,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
             simplybookCompanyLogin: '',
             simplybookApiKey: '',
             simplybookApiSecret: '',
-            simplybookCountryFieldHash: DEFAULT_COUNTRY_FIELD_HASH,
+            simplybookCountryFieldHash: '',
             stripeSecretKey: '',
             stripeWebhookSecret: '',
             paypalClientId: '',
@@ -308,7 +328,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
         simplybookCompanyLogin: row.simplybook_company_login || fallback?.simplybookCompanyLogin || '',
         simplybookApiKey: decryptSecret(row.simplybook_api_key_enc) || fallback?.simplybookApiKey || '',
         simplybookApiSecret: decryptSecret(row.simplybook_api_secret_enc) || fallback?.simplybookApiSecret || '',
-        simplybookCountryFieldHash: row.simplybook_country_field_hash || fallback?.simplybookCountryFieldHash || DEFAULT_COUNTRY_FIELD_HASH,
+        simplybookCountryFieldHash: row.simplybook_country_field_hash || fallback?.simplybookCountryFieldHash || '',
         stripeSecretKey: decryptSecret(row.stripe_secret_key_enc) || fallback?.stripeSecretKey || '',
         stripeWebhookSecret: decryptSecret(row.stripe_webhook_secret_enc) || fallback?.stripeWebhookSecret || '',
         paypalClientId: row.paypal_client_id || fallback?.paypalClientId || '',
@@ -432,8 +452,8 @@ async function upsertStoreSettings(shop, input = {}) {
         ? input.simplybookCompanyLogin.trim() || null
         : (existing.simplybook_company_login || null);
     const simplybookCountryFieldHash = typeof input.simplybookCountryFieldHash === 'string'
-        ? input.simplybookCountryFieldHash.trim() || DEFAULT_COUNTRY_FIELD_HASH
-        : (existing.simplybook_country_field_hash || DEFAULT_COUNTRY_FIELD_HASH);
+        ? input.simplybookCountryFieldHash.trim() || null
+        : (existing.simplybook_country_field_hash || null);
     const paypalClientId = typeof input.paypalClientId === 'string'
         ? input.paypalClientId.trim() || null
         : (existing.paypal_client_id || null);
@@ -580,6 +600,175 @@ async function markPaymentProcessed(paymentKey, { shop = '', bookingId = '', pro
     );
 }
 
+/**
+ * Atomically claims confirmation ownership for a payment/booking key using
+ * PostgreSQL INSERT ... ON CONFLICT DO NOTHING (prevents concurrent webhook + return-URL races).
+ * Returns true if this caller acquired the lock, false if already claimed/processed.
+ */
+async function claimPaymentConfirmation(paymentKey, { shop = '', bookingId = '', provider = '' } = {}) {
+    if (!paymentKey) return true;
+    const db = getPool();
+    if (!db) {
+        if (memoryProcessedPayments.has(paymentKey)) return false;
+        memoryProcessedPayments.add(paymentKey);
+        return true;
+    }
+
+    await ensureSchema();
+    const res = await db.query(
+        `INSERT INTO processed_payments (payment_key, shop, booking_id, provider)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (payment_key) DO NOTHING
+         RETURNING payment_key`,
+        [paymentKey, String(shop || ''), String(bookingId || ''), String(provider || '')]
+    );
+    return res.rowCount > 0;
+}
+
+async function releasePaymentConfirmation(paymentKey) {
+    if (!paymentKey) return;
+    const db = getPool();
+    if (!db) {
+        memoryProcessedPayments.delete(paymentKey);
+        return;
+    }
+
+    await ensureSchema();
+    await db.query('DELETE FROM processed_payments WHERE payment_key = $1', [paymentKey]);
+}
+
+async function claimBookingAttempt(attemptKey, { shop = '', ttlMs = 2 * 60 * 1000 } = {}) {
+    if (!attemptKey) return { acquired: true, existing: null };
+    const now = Date.now();
+    const expiresAt = new Date(now + ttlMs);
+    const db = getPool();
+
+    if (!db) {
+        const cur = memoryBookingAttempts.get(attemptKey);
+        if (cur && cur.expiresAt > now) {
+            return { acquired: false, existing: cur };
+        }
+        const entry = {
+            attemptKey,
+            shop: String(shop || ''),
+            status: 'pending',
+            bookingId: null,
+            response: null,
+            expiresAt: expiresAt.getTime()
+        };
+        memoryBookingAttempts.set(attemptKey, entry);
+        return { acquired: true, existing: null };
+    }
+
+    await ensureSchema();
+    await db.query(
+        'DELETE FROM booking_attempts WHERE attempt_key = $1 AND expires_at <= NOW()',
+        [attemptKey]
+    );
+
+    const insertRes = await db.query(
+        `INSERT INTO booking_attempts (attempt_key, shop, status, expires_at, updated_at)
+         VALUES ($1, $2, 'pending', $3, NOW())
+         ON CONFLICT (attempt_key) DO NOTHING
+         RETURNING attempt_key`,
+        [attemptKey, String(shop || ''), expiresAt]
+    );
+
+    if (insertRes.rowCount > 0) {
+        return { acquired: true, existing: null };
+    }
+
+    const { rows } = await db.query(
+        'SELECT attempt_key, shop, status, booking_id, response_json, expires_at FROM booking_attempts WHERE attempt_key = $1 LIMIT 1',
+        [attemptKey]
+    );
+    const row = rows[0];
+    if (!row) {
+        return { acquired: true, existing: null };
+    }
+
+    return {
+        acquired: false,
+        existing: {
+            attemptKey: row.attempt_key,
+            shop: row.shop,
+            status: row.status,
+            bookingId: row.booking_id,
+            response: row.response_json || null,
+            expiresAt: row.expires_at ? new Date(row.expires_at).getTime() : 0
+        }
+    };
+}
+
+async function updateBookingAttempt(attemptKey, { status, bookingId = null, response = null, ttlMs = 30 * 60 * 1000 } = {}) {
+    if (!attemptKey) return;
+    const expiresAt = new Date(Date.now() + ttlMs);
+    const db = getPool();
+
+    if (!db) {
+        const cur = memoryBookingAttempts.get(attemptKey) || { attemptKey, shop: '' };
+        memoryBookingAttempts.set(attemptKey, {
+            ...cur,
+            status,
+            bookingId: bookingId !== null ? String(bookingId) : cur.bookingId,
+            response,
+            expiresAt: expiresAt.getTime()
+        });
+        return;
+    }
+
+    await ensureSchema();
+    await db.query(
+        `UPDATE booking_attempts
+         SET status = $2,
+             booking_id = $3,
+             response_json = $4,
+             expires_at = $5,
+             updated_at = NOW()
+         WHERE attempt_key = $1`,
+        [
+            attemptKey,
+            status,
+            bookingId !== null ? String(bookingId) : null,
+            response ? JSON.stringify(response) : null,
+            expiresAt
+        ]
+    );
+}
+
+async function releaseBookingAttempt(attemptKey) {
+    if (!attemptKey) return;
+    const db = getPool();
+    if (!db) {
+        memoryBookingAttempts.delete(attemptKey);
+        return;
+    }
+
+    await ensureSchema();
+    await db.query('DELETE FROM booking_attempts WHERE attempt_key = $1', [attemptKey]);
+}
+
+async function releaseBookingAttemptByBookingId(shop, bookingId) {
+    if (!bookingId) return;
+    const shopLabel = String(shop || 'default');
+    const idStr = String(bookingId);
+    const db = getPool();
+    if (!db) {
+        for (const [k, v] of memoryBookingAttempts.entries()) {
+            if (v && v.shop === shopLabel && String(v.bookingId || '') === idStr) {
+                memoryBookingAttempts.delete(k);
+            }
+        }
+        return;
+    }
+
+    await ensureSchema();
+    await db.query(
+        'DELETE FROM booking_attempts WHERE shop = $1 AND booking_id = $2',
+        [shopLabel, idStr]
+    );
+}
+
 module.exports = {
     DEFAULT_COUNTRY_FIELD_HASH,
     normalizeShop,
@@ -591,5 +780,11 @@ module.exports = {
     getPublicStoreSettings,
     upsertStoreSettings,
     hasProcessedPayment,
-    markPaymentProcessed
+    markPaymentProcessed,
+    claimPaymentConfirmation,
+    releasePaymentConfirmation,
+    claimBookingAttempt,
+    updateBookingAttempt,
+    releaseBookingAttempt,
+    releaseBookingAttemptByBookingId
 };

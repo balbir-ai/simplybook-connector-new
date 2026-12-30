@@ -12,7 +12,7 @@ const {
     getAuthenticatedAdminShop
 } = require('./shopify');
 const { settingsRouter, renderInstallPage, renderSettingsPage } = require('./settings.router');
-const { bookingRouter, stripeWebhookHandler } = require('./simplybook-rpc.router');
+const { bookingRouter, paymentCallbacksRouter, stripeWebhookHandler } = require('./simplybook-rpc.router');
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -39,9 +39,9 @@ app.post(
 );
 
 app.use(cors({
-    origin: '*',
+    origin: true,
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Shopify-Shop-Domain'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Shopify-Shop-Domain', 'X-Idempotency-Key'],
     credentials: true
 }));
 
@@ -60,11 +60,61 @@ app.get(
 // Per-store Shopify App Settings UI & Admin API
 app.use(settingsRouter);
 
-// Shopify App Proxy routes (https://<shop>.myshopify.com/apps/booking/* -> /proxy/*)
-app.use('/proxy', verifyAppProxy, bookingRouter);
+/**
+ * Shopify App Proxy edge servers can intercept HTTP 4xx/5xx responses and replace
+ * the JSON body with Shopify's storefront HTML error page (<!doctype html>...).
+ * For authenticated /proxy/* JSON error responses, send HTTP 200 with the original
+ * status preserved in `httpStatus` so storefront JS always receives valid JSON.
+ */
+function ensureShopifyProxyJsonEnvelope(_req, res, next) {
+    const origJson = res.json.bind(res);
+    res.json = function proxySafeJson(body) {
+        const status = res.statusCode || 200;
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.type('application/json; charset=utf-8');
+        if (status >= 400 && body && typeof body === 'object' && !Array.isArray(body)) {
+            res.status(200);
+            return origJson({
+                ...body,
+                success: false,
+                httpStatus: status
+            });
+        }
+        return origJson(body);
+    };
+    return next();
+}
 
-// Direct API routes (PayPal capture/webhooks and store-scoped backend calls)
-app.use('/api', bookingRouter);
+// Shopify App Proxy routes (https://<shop>.myshopify.com/apps/booking/* -> /proxy/*)
+app.use('/proxy', verifyAppProxy, ensureShopifyProxyJsonEnvelope, bookingRouter);
+
+// Direct payment callbacks & webhooks (Stripe return, PayPal capture/webhook, signed cancel)
+app.use('/api', paymentCallbacksRouter);
+
+// Optional direct /api booking endpoints (disabled by default in production so storefront
+// traffic must pass through Shopify App Proxy HMAC verification)
+if (process.env.ALLOW_DIRECT_API_BOOKING === 'true') {
+    app.use('/api', bookingRouter);
+}
+
+// Always return JSON (never Express HTML <!DOCTYPE html>) for unmatched App Proxy / API routes
+app.use('/proxy', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({
+        success: false,
+        httpStatus: 404,
+        code: 'NOT_FOUND',
+        error: 'Requested booking API endpoint was not found.'
+    });
+});
+app.use('/api', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return res.status(404).json({
+        success: false,
+        code: 'NOT_FOUND',
+        error: 'Requested API endpoint was not found.'
+    });
+});
 
 // Dedicated JSON health check
 app.get('/health', (req, res) => {
@@ -106,6 +156,29 @@ app.get('/', (req, res, next) => {
         }
         return res.type('html').send(renderSettingsPage(req.adminShop));
     });
+});
+
+// Ensure API & App Proxy errors always return JSON instead of HTML error pages
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    const isJsonRoute = req.path.startsWith('/proxy') || req.path.startsWith('/api');
+    if (isJsonRoute) {
+        const status = err.status || err.statusCode || 500;
+        console.error(`[API Error] ${req.method} ${req.originalUrl}:`, err.message);
+        res.set('Cache-Control', 'no-store');
+        if (req.path.startsWith('/proxy')) {
+            return res.status(200).json({
+                success: false,
+                httpStatus: status,
+                error: status >= 500 ? 'Unable to process your request right now. Please try again.' : err.message
+            });
+        }
+        return res.status(status).json({
+            success: false,
+            error: status >= 500 ? 'Internal server error' : err.message
+        });
+    }
+    return next(err);
 });
 
 if (require.main === module) {

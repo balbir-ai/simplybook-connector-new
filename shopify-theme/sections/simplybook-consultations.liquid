@@ -1,0 +1,1397 @@
+{% comment %}
+  SimplyBook Consultation Listing Section (Standalone, Multi-Store Reusable)
+  - Matches Ayurveda Consultation 2.0 visual design (overlapping banner, per-tab subtitles,
+    pill tabs, 4-card desktop slider, animated arrow CTA, info popup modal)
+  - Powered exclusively by Shopify App Proxy (/apps/booking/*) — zero hardcoded store URLs
+  - Supports dynamic categories, Online vs In-Person filtering, Packages, and SimplyBook images
+{% endcomment %}
+
+{%- assign sid = section.id -%}
+{%- assign proxy_base = section.settings.proxy_base_path | default: '/apps/booking' | strip -%}
+{%- assign default_booking_path = request.locale.root_url | append: '/pages/booking-appointment' | replace: '//', '/' -%}
+{%- assign booking_url = section.settings.booking_page_url | default: default_booking_path | strip -%}
+
+<style>
+  #sb-consult-{{ sid }} {
+    width: 100%;
+    position: relative;
+    background: var(--sb-section-bg, transparent);
+    overflow: hidden;
+    font-family: inherit;
+  }
+  #sb-consult-{{ sid }} * {
+    box-sizing: border-box;
+  }
+  #sb-consult-{{ sid }}::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 60%;
+    background-color: var(--sb-bg-1, #9b7653);
+    background-image: var(--sb-bg-image, linear-gradient(135deg, var(--sb-bg-1, #9b7653), var(--sb-bg-2, #b8956f)));
+    background-size: cover;
+    background-position: center;
+    z-index: 0;
+  }
+  #sb-consult-{{ sid }} .sb-container {
+    max-width: 1440px;
+    margin-inline: auto;
+    padding: var(--sb-pad-top, 64px) 48px var(--sb-pad-bottom, 64px);
+    position: relative;
+    z-index: 1;
+  }
+  #sb-consult-{{ sid }} .sb-header {
+    text-align: center;
+  }
+  #sb-consult-{{ sid }} .sb-header h2 {
+    font-size: clamp(30px, 4vw, 48px);
+    font-weight: 300;
+    color: var(--sb-banner-text, #ffffff);
+    margin: 0 0 16px;
+    line-height: 1.2;
+    letter-spacing: 0;
+  }
+  #sb-consult-{{ sid }} .sb-header h2 strong {
+    font-weight: 700;
+  }
+  #sb-consult-{{ sid }} .sb-header h2 p {
+    margin: 0;
+    display: inline;
+  }
+  #sb-consult-{{ sid }} .sb-subtitle {
+    font-size: 17px;
+    color: var(--sb-banner-text, #ffffff);
+    max-width: 700px;
+    margin: 0 auto 36px;
+    line-height: 1.55;
+    opacity: 0.94;
+  }
+  #sb-consult-{{ sid }} .sb-subtitle p {
+    margin: 0;
+  }
+
+  /* Pill Tabs Bar */
+  #sb-consult-{{ sid }} .sb-tabs-wrapper {
+    display: flex;
+    justify-content: center;
+    overflow-x: auto;
+    margin-bottom: 24px;
+    position: relative;
+    z-index: 2;
+    scrollbar-width: none;
+  }
+  #sb-consult-{{ sid }} .sb-tabs-wrapper::-webkit-scrollbar {
+    display: none;
+  }
+  #sb-consult-{{ sid }} .sb-tabs {
+    display: inline-flex;
+    gap: 6px;
+    background: var(--sb-tab-bg, #915916);
+    padding: 4px;
+    border-radius: 14px;
+    white-space: nowrap;
+  }
+  #sb-consult-{{ sid }} .sb-tab-btn {
+    background: none;
+    border: none;
+    color: var(--sb-tab-text, #ffffff);
+    font-size: 15px;
+    font-weight: 500;
+    padding: 10px 26px;
+    border-radius: 11px;
+    cursor: pointer;
+    transition: background 0.17s ease, color 0.13s ease;
+  }
+  #sb-consult-{{ sid }} .sb-tab-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+  #sb-consult-{{ sid }} .sb-tab-btn.active {
+    background: var(--sb-tab-active-bg, #b68448);
+    color: #ffffff;
+  }
+
+  /* Slider & Cards */
+  #sb-consult-{{ sid }} .sb-cards-wrapper {
+    position: relative;
+    padding: 0 20px;
+  }
+  #sb-consult-{{ sid }} .sb-slider-nav {
+    position: absolute;
+    top: 38%;
+    transform: translateY(-50%);
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+    background: rgba(155, 145, 134, 0.85);
+    color: #ffffff;
+    border: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+    transition: background 0.25s ease, opacity 0.25s ease;
+    backdrop-filter: blur(4px);
+  }
+  #sb-consult-{{ sid }} .sb-slider-nav:hover:not([disabled]) {
+    background: var(--sb-cta-bg, #423430);
+  }
+  #sb-consult-{{ sid }} .sb-slider-nav[disabled] {
+    opacity: 0.3;
+    pointer-events: none;
+  }
+  #sb-consult-{{ sid }} .sb-slider-nav-left { left: -6px; }
+  #sb-consult-{{ sid }} .sb-slider-nav-right { right: -6px; }
+
+  #sb-consult-{{ sid }} .sb-track {
+    display: flex;
+    gap: 18px;
+    padding: 6px 0 18px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  #sb-consult-{{ sid }} .sb-track::-webkit-scrollbar {
+    display: none;
+  }
+
+  #sb-consult-{{ sid }} .sb-card {
+    background: var(--sb-card-bg, #f7f6f5);
+    border-radius: 20px;
+    overflow: hidden;
+    transition: transform 0.25s ease, box-shadow 0.25s ease;
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 calc((100% - 54px) / 4);
+    min-width: 280px;
+    scroll-snap-align: start;
+    box-shadow: 0 8px 24px rgba(42, 29, 15, 0.08);
+  }
+  #sb-consult-{{ sid }} .sb-card:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 14px 30px rgba(42, 29, 15, 0.12);
+  }
+  #sb-consult-{{ sid }} .sb-card-img-wrap {
+    position: relative;
+    width: 100%;
+    height: 230px;
+    overflow: hidden;
+    background: #efe6da;
+  }
+  #sb-consult-{{ sid }} .sb-card-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.35s ease;
+  }
+  #sb-consult-{{ sid }} .sb-card:hover .sb-card-img {
+    transform: scale(1.03);
+  }
+  #sb-consult-{{ sid }} .sb-card-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, #f3e6d6, #e5d1b8);
+    color: #8c6840;
+  }
+  #sb-consult-{{ sid }} .sb-badge {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    background: var(--sb-inperson-badge, #5c7726);
+    color: #ffffff;
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 1.5px;
+    z-index: 2;
+  }
+  #sb-consult-{{ sid }} .sb-badge.status-online {
+    background: var(--sb-online-badge, #3b3b3b);
+    text-transform: uppercase;
+  }
+  #sb-consult-{{ sid }} .sb-badge.status-package {
+    background: var(--sb-package-badge, #8b5e34);
+  }
+
+  #sb-consult-{{ sid }} .sb-card-content {
+    padding: 20px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  #sb-consult-{{ sid }} .sb-card-title {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--sb-text-primary, #423430);
+    line-height: 1.35;
+    margin: 0 0 12px;
+    min-height: 48px;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+  #sb-consult-{{ sid }} .sb-detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  #sb-consult-{{ sid }} .sb-duration {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 15px;
+    color: var(--sb-text-primary, #423430);
+    font-weight: 600;
+  }
+  #sb-consult-{{ sid }} .sb-info-btn {
+    background: transparent;
+    border: none;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    color: var(--sb-text-primary, #423430);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.2s ease;
+    flex-shrink: 0;
+  }
+  #sb-consult-{{ sid }} .sb-info-btn:hover {
+    background: rgba(66, 52, 48, 0.08);
+  }
+  #sb-consult-{{ sid }} .sb-card-footer {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 16px;
+    border-top: 1px solid #ece7e2;
+    gap: 10px;
+  }
+  #sb-consult-{{ sid }} .sb-card-price {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--sb-text-primary, #423430);
+    background-color: #ffffff;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid #eae6e5;
+    white-space: nowrap;
+  }
+  #sb-consult-{{ sid }} .sb-book-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    background-color: var(--sb-cta-bg, #423430);
+    color: var(--sb-cta-text, #ffffff);
+    padding: 6px 6px 6px 14px;
+    border-radius: 12px;
+    text-decoration: none;
+    font-weight: 500;
+    border: none;
+    cursor: pointer;
+    gap: 12px;
+    font-size: 15px;
+    transition: background-color 0.25s ease;
+  }
+  #sb-consult-{{ sid }} .sb-book-btn:hover {
+    filter: brightness(1.08);
+  }
+  #sb-consult-{{ sid }} .sb-book-btn-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+  #sb-consult-{{ sid }} .sb-book-btn:hover .sb-book-btn-icon svg {
+    animation: sbArrow-{{ sid }} 0.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes sbArrow-{{ sid }} {
+    0% { transform: translate(0, 0); opacity: 1; }
+    40% { transform: translate(7px, -7px); opacity: 0; }
+    50% { transform: translate(-7px, 7px); opacity: 0; }
+    90% { transform: translate(0, 0); opacity: 1; }
+    100% { transform: translate(0, 0); opacity: 1; }
+  }
+
+  /* Empty / Error / Loading */
+  #sb-consult-{{ sid }} .sb-state-box {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 32px 20px;
+    text-align: center;
+    color: #6f5f56;
+    font-size: 15px;
+    box-shadow: 0 6px 20px rgba(42, 29, 15, 0.06);
+  }
+  #sb-consult-{{ sid }} .sb-retry-btn {
+    margin-top: 12px;
+    background: var(--sb-cta-bg, #423430);
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 9px 18px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  #sb-consult-{{ sid }} .sb-skel {
+    background: linear-gradient(90deg, #efe7dc 25%, #f7f1e9 50%, #efe7dc 75%);
+    background-size: 200% 100%;
+    animation: sbSkel-{{ sid }} 1.4s infinite;
+  }
+  @keyframes sbSkel-{{ sid }} {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  /* Info Popup (matching Ayurveda Consultation 2.0 #infoPopup) */
+  #sb-consult-{{ sid }} .sb-popup-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(28, 20, 12, 0.56);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    backdrop-filter: blur(2px);
+  }
+  #sb-consult-{{ sid }} .sb-popup-overlay.active {
+    display: flex;
+  }
+  #sb-consult-{{ sid }} .sb-info-popup {
+    position: relative;
+    width: 100%;
+    max-width: 820px;
+    max-height: 85vh;
+    background: #ffffff;
+    border-radius: 20px;
+    padding: 30px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+  }
+  #sb-consult-{{ sid }} .sb-popup-close {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    border: none;
+    background: transparent;
+    color: #423430;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  #sb-consult-{{ sid }} .sb-popup-close:hover {
+    background: rgba(66, 52, 48, 0.08);
+  }
+  #sb-consult-{{ sid }} .sb-popup-header {
+    flex-shrink: 0;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #B68448;
+  }
+  #sb-consult-{{ sid }} .sb-popup-title {
+    margin: 0;
+    font-size: 24px;
+    line-height: 1.3;
+    font-weight: 700;
+    color: #423430;
+    padding-right: 36px;
+  }
+  #sb-consult-{{ sid }} .sb-popup-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 8px;
+    font-size: 14px;
+    color: #7d6b61;
+  }
+  #sb-consult-{{ sid }} .sb-popup-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin-top: 16px;
+    padding-right: 12px;
+    text-align: left;
+    color: #423430;
+    font-size: 15.5px;
+    line-height: 1.6;
+    overflow-wrap: break-word;
+  }
+  #sb-consult-{{ sid }} .sb-popup-body ul,
+  #sb-consult-{{ sid }} .sb-popup-body ol {
+    padding-left: 22px;
+    margin: 10px 0;
+  }
+  #sb-consult-{{ sid }} .sb-popup-body li {
+    margin-bottom: 8px;
+  }
+  #sb-consult-{{ sid }} .sb-popup-body::-webkit-scrollbar { width: 5px; }
+  #sb-consult-{{ sid }} .sb-popup-body::-webkit-scrollbar-thumb { background: #B68448; border-radius: 10px; }
+  #sb-consult-{{ sid }} .sb-popup-body::-webkit-scrollbar-track { background: #EDE5DB; border-radius: 10px; }
+  #sb-consult-{{ sid }} .sb-popup-footer {
+    flex-shrink: 0;
+    padding-top: 16px;
+    margin-top: 16px;
+    border-top: 1px solid #eee5da;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  @media (max-width: 1240px) {
+    #sb-consult-{{ sid }} .sb-card {
+      flex: 0 0 calc((100% - 36px) / 3);
+    }
+  }
+  @media (max-width: 960px) {
+    #sb-consult-{{ sid }} .sb-container {
+      padding: 40px 24px 48px;
+    }
+    #sb-consult-{{ sid }} .sb-card {
+      flex: 0 0 calc((100% - 18px) / 2);
+    }
+  }
+  @media (max-width: 768px) {
+    #sb-consult-{{ sid }} .sb-container {
+      padding: 28px 16px 36px;
+    }
+    #sb-consult-{{ sid }} .sb-header h2,
+    #sb-consult-{{ sid }} .sb-subtitle {
+      text-align: left;
+    }
+    #sb-consult-{{ sid }} .sb-tabs-wrapper {
+      justify-content: flex-start;
+    }
+    #sb-consult-{{ sid }} .sb-cards-wrapper {
+      padding: 0;
+    }
+    #sb-consult-{{ sid }} .sb-slider-nav {
+      display: none !important;
+    }
+    #sb-consult-{{ sid }} .sb-card {
+      flex: 0 0 85%;
+      min-width: 270px;
+    }
+    #sb-consult-{{ sid }} .sb-info-popup {
+      padding: 20px;
+      border-radius: 14px;
+    }
+    #sb-consult-{{ sid }} .sb-popup-title {
+      font-size: 20px;
+    }
+  }
+</style>
+
+<section
+  id="sb-consult-{{ sid }}"
+  class="sb-consult-wrapper"
+  data-section-id="{{ sid }}"
+  data-proxy-base="{{ proxy_base | escape }}"
+  data-booking-url="{{ booking_url | escape }}"
+  data-include-packages="{{ section.settings.include_packages }}"
+  data-auto-categories="{{ section.settings.auto_append_categories }}"
+  data-hide-empty-tabs="{{ section.settings.hide_empty_tabs }}"
+  data-book-label="{{ section.settings.book_button_label | escape }}"
+  data-package-cta-label="{{ section.settings.package_cta_label | escape }}"
+  data-online-badge="{{ section.settings.online_badge_label | escape }}"
+  data-inperson-badge="{{ section.settings.in_person_badge_label | escape }}"
+  data-package-badge="{{ section.settings.package_badge_label | escape }}"
+  data-duration-unit="{{ section.settings.duration_unit_label | escape }}"
+  data-free-label="{{ section.settings.free_label | escape }}"
+  data-empty-state="{{ section.settings.empty_state_text | escape }}"
+  data-info-default-title="{{ section.settings.info_popup_title | escape }}"
+  data-fallback-image="{% if section.settings.fallback_image != blank %}{{ section.settings.fallback_image | image_url: width: 900 }}{% endif %}"
+  style="
+    {% if section.settings.bg_image != blank %}--sb-bg-image: url({{ section.settings.bg_image | image_url: width: 2400 }});{% endif %}
+    --sb-bg-1: {{ section.settings.bg_color_1 }};
+    --sb-bg-2: {{ section.settings.bg_color_2 }};
+    --sb-banner-text: {{ section.settings.banner_text_color }};
+    --sb-section-bg: {{ section.settings.section_bg_color }};
+    --sb-tab-bg: {{ section.settings.tab_bg_color }};
+    --sb-tab-active-bg: {{ section.settings.tab_active_bg_color }};
+    --sb-tab-text: {{ section.settings.tab_text_color }};
+    --sb-card-bg: {{ section.settings.card_bg_color }};
+    --sb-text-primary: {{ section.settings.text_primary_color }};
+    --sb-cta-bg: {{ section.settings.cta_bg_color }};
+    --sb-cta-text: {{ section.settings.cta_text_color }};
+    --sb-online-badge: {{ section.settings.online_badge_color }};
+    --sb-inperson-badge: {{ section.settings.in_person_badge_color }};
+    --sb-package-badge: {{ section.settings.package_badge_color }};
+    --sb-pad-top: {{ section.settings.padding_top }}px;
+    --sb-pad-bottom: {{ section.settings.padding_bottom }}px;
+  "
+>
+  <div class="sb-container">
+    <div class="sb-header">
+      {%- if section.settings.heading != blank -%}
+        <h2>{{ section.settings.heading }}</h2>
+      {%- endif -%}
+      <div class="sb-subtitle" data-sb-subtitle>
+        {{ section.settings.default_subtitle }}
+      </div>
+
+      <div class="sb-tabs-wrapper">
+        <div class="sb-tabs" role="tablist" aria-label="Consultation categories" data-sb-tabs></div>
+      </div>
+    </div>
+
+    <div class="sb-cards-wrapper">
+      <button class="sb-slider-nav sb-slider-nav-left" type="button" aria-label="Previous" data-sb-prev disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      </button>
+
+      <div class="sb-track" data-sb-track aria-live="polite">
+        {% for i in (1..4) %}
+          <div class="sb-card" aria-hidden="true">
+            <div class="sb-card-img-wrap sb-skel"></div>
+            <div class="sb-card-content">
+              <div class="sb-skel" style="height:20px;width:78%;border-radius:6px;margin-bottom:14px;"></div>
+              <div class="sb-skel" style="height:16px;width:45%;border-radius:6px;margin-bottom:24px;"></div>
+              <div style="display:flex;gap:10px;margin-top:auto;">
+                <div class="sb-skel" style="height:40px;width:76px;border-radius:10px;"></div>
+                <div class="sb-skel" style="height:40px;flex:1;border-radius:10px;"></div>
+              </div>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+
+      <button class="sb-slider-nav sb-slider-nav-right" type="button" aria-label="Next" data-sb-next disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </button>
+    </div>
+
+    <div class="sb-state-box" data-sb-state hidden></div>
+  </div>
+
+  <!-- Info Popup Modal -->
+  <div class="sb-popup-overlay" data-sb-info-popup role="dialog" aria-modal="true">
+    <div class="sb-info-popup">
+      <button class="sb-popup-close" type="button" aria-label="Close" data-sb-popup-close>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+      <div class="sb-popup-header">
+        <h3 class="sb-popup-title" data-sb-popup-title>{{ section.settings.info_popup_title }}</h3>
+        <div class="sb-popup-meta" data-sb-popup-meta></div>
+      </div>
+      <div class="sb-popup-body" data-sb-popup-body></div>
+      <div class="sb-popup-footer" data-sb-popup-footer></div>
+    </div>
+  </div>
+
+  <script type="application/json" data-sb-tab-config>
+    {%- assign filter_tab_blocks = section.blocks | where: 'type', 'filter_tab' -%}
+    [
+      {%- for block in filter_tab_blocks -%}
+        {
+          "id": {{ block.id | json }},
+          "label": {{ block.settings.label | json }},
+          "subtitle": {{ block.settings.subtitle | json }},
+          "filterType": {{ block.settings.filter_type | json }},
+          "categoryMatch": {{ block.settings.category_match | json }}
+        }{% unless forloop.last %},{% endunless %}
+      {%- endfor -%}
+    ]
+  </script>
+</section>
+
+<script>
+(function () {
+  const root = document.getElementById('sb-consult-{{ sid }}');
+  if (!root || root.dataset.sbInit === '1') return;
+  root.dataset.sbInit = '1';
+
+  const SIMPLYBOOK_IMG_HOST = 'https://user-api.simplybook.me';
+  const proxyBase = (root.dataset.proxyBase || '/apps/booking').replace(/\/$/, '');
+  const bookingUrl = root.dataset.bookingUrl || '/pages/booking-appointment';
+  const includePackages = root.dataset.includePackages === 'true';
+  const autoCategories = root.dataset.autoCategories === 'true';
+  const hideEmptyTabs = root.dataset.hideEmptyTabs === 'true';
+  const fallbackImage = root.dataset.fallbackImage || '';
+
+  const labels = {
+    book: root.dataset.bookLabel || 'Book Session',
+    packageCta: root.dataset.packageCtaLabel || 'View Details',
+    online: root.dataset.onlineBadge || 'ONLINE',
+    inPerson: root.dataset.inpersonBadge || 'In Person Sessions',
+    pkg: root.dataset.packageBadge || 'Package',
+    durationUnit: root.dataset.durationUnit || 'Minutes',
+    free: root.dataset.freeLabel || 'Free',
+    empty: root.dataset.emptyState || 'No consultations available right now.',
+    infoDefaultTitle: root.dataset.infoDefaultTitle || 'Consultation Details'
+  };
+
+  const subtitleEl = root.querySelector('[data-sb-subtitle]');
+  const defaultSubtitleHtml = subtitleEl ? subtitleEl.innerHTML : '';
+  const tabsEl = root.querySelector('[data-sb-tabs]');
+  const trackEl = root.querySelector('[data-sb-track]');
+  const prevBtn = root.querySelector('[data-sb-prev]');
+  const nextBtn = root.querySelector('[data-sb-next]');
+  const stateEl = root.querySelector('[data-sb-state]');
+  const infoPopup = root.querySelector('[data-sb-info-popup]');
+  const popupTitleEl = root.querySelector('[data-sb-popup-title]');
+  const popupMetaEl = root.querySelector('[data-sb-popup-meta]');
+  const popupBodyEl = root.querySelector('[data-sb-popup-body]');
+  const popupFooterEl = root.querySelector('[data-sb-popup-footer]');
+
+  let configuredTabs = [];
+  try {
+    configuredTabs = JSON.parse(root.querySelector('[data-sb-tab-config]').textContent || '[]');
+  } catch {
+    configuredTabs = [];
+  }
+  if (!configuredTabs.length) {
+    configuredTabs = [
+      { id: 'all', label: 'All Sessions', subtitle: '', filterType: 'all', categoryMatch: '' },
+      { id: 'in_person', label: 'In Person Sessions', subtitle: '', filterType: 'in_person', categoryMatch: '' },
+      { id: 'online', label: 'Online', subtitle: '', filterType: 'online', categoryMatch: '' }
+    ];
+  }
+
+  let allItems = [];
+  let dynamicCategories = [];
+  let activeTabs = [];
+  let activeTabId = null;
+
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeHtml(dirty) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(dirty || ''), 'text/html');
+    const allowed = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'B', 'STRONG', 'I', 'EM', 'DIV', 'SPAN', 'H3', 'H4', 'H5']);
+    function clean(node) {
+      Array.from(node.childNodes).forEach((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          if (!allowed.has(child.tagName)) {
+            child.replaceWith(doc.createTextNode(child.textContent || ''));
+            return;
+          }
+          Array.from(child.attributes).forEach((a) => child.removeAttribute(a.name));
+          clean(child);
+        } else if (child.nodeType !== Node.TEXT_NODE) {
+          child.remove();
+        }
+      });
+    }
+    clean(doc.body);
+    return doc.body.innerHTML;
+  }
+
+  function resolveImageUrl(item) {
+    if (item._imageUrl) return item._imageUrl;
+    if (item.image) {
+      const img = typeof item.image === 'string' ? item.image : item.image.url;
+      if (img) return img;
+    }
+    if (item.picture_path) {
+      const p = String(item.picture_path).trim();
+      if (p) return /^https?:\/\//i.test(p) ? p : SIMPLYBOOK_IMG_HOST + (p.startsWith('/') ? p : '/' + p);
+    }
+    return fallbackImage || '';
+  }
+
+  function resolveSessionType(item) {
+    if (item._sessionType === 'online' || item._sessionType === 'in_person') return item._sessionType;
+    const onlineFlag = item.online_meeting_is_enabled;
+    if (onlineFlag === true || onlineFlag === 1 || onlineFlag === '1' || onlineFlag === 'true') return 'online';
+    const name = String(item.name || '').toLowerCase();
+    if (/\b(online|zoom|video|virtual|virtuell|webinar)\b/i.test(name) && !/\b(in[- ]?person|visit)\b/i.test(name)) {
+      return 'online';
+    }
+    return 'in_person';
+  }
+
+  function resolveIsPackage(item) {
+    if (item._isPackage === true || item._itemType === 'package') return true;
+    const cats = Array.isArray(item._categories) ? item._categories.map((c) => c.name || '').join(' ') : '';
+    const text = `${item.name || ''} ${cats}`;
+    return /\b(package|packages|bundle|bundles|paket|pakete)\b/i.test(text);
+  }
+
+  function parseStrictPrice(item) {
+    if (item._hasValidPrice === false) return { valid: false, value: null };
+    if (item._hasValidPrice === true && typeof item._price === 'number') {
+      return { valid: true, value: item._price };
+    }
+    const candidates = [item.price_with_tax, item.price, item.price_without_tax];
+    for (const c of candidates) {
+      if (c === null || c === undefined) continue;
+      if (typeof c === 'number' && Number.isFinite(c) && c >= 0) return { valid: true, value: c };
+      const s = String(c).trim();
+      if (/^\d+(?:\.\d+)?$/.test(s)) return { valid: true, value: Number(s) };
+    }
+    return { valid: false, value: null };
+  }
+
+  function formatPrice(amount, currency, hasValidPrice) {
+    if (hasValidPrice === false || amount === null || amount === undefined) return 'Price unavailable';
+    const num = Number(amount);
+    if (!Number.isFinite(num) || num < 0) return 'Price unavailable';
+    if (num === 0) return labels.free;
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency: (currency || 'USD').toUpperCase(),
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      }).format(num);
+    } catch {
+      return `${(currency || 'USD').toUpperCase()} ${num.toFixed(2)}`;
+    }
+  }
+
+  function matchesTab(item, tab) {
+    const type = tab.filterType || 'all';
+    if (type === 'all') return true;
+    if (type === 'online') return item._sessionType === 'online' && !item._isPackage;
+    if (type === 'in_person') return item._sessionType === 'in_person' && !item._isPackage;
+    if (type === 'packages') return Boolean(item._isPackage);
+    if (type === 'category') {
+      const needle = String(tab.categoryMatch || tab.label || '').trim().toLowerCase();
+      if (!needle) return true;
+      const cats = Array.isArray(item._categories) ? item._categories : [];
+      if (cats.some((c) => String(c.id).toLowerCase() === needle || String(c.name).toLowerCase() === needle)) return true;
+      const rawIds = Array.isArray(item.categories) ? item.categories.map((x) => String(x).toLowerCase()) : [];
+      return rawIds.includes(needle);
+    }
+    return true;
+  }
+
+  function buildBookingHref(item) {
+    const sep = bookingUrl.includes('?') ? '&' : '?';
+    const params = new URLSearchParams();
+    params.set('service_id', String(item.id));
+    if (item.name) params.set('title', item.name);
+    if (item._price !== undefined) params.set('price', Number(item._price).toFixed(2));
+    const catName = Array.isArray(item._categories) && item._categories[0]?.name
+      ? item._categories[0].name
+      : (item._sessionType === 'online' ? labels.online : labels.inPerson);
+    params.set('category', catName);
+    return `${bookingUrl}${sep}${params.toString()}`;
+  }
+
+  function openInfoPopup(item) {
+    popupTitleEl.textContent = item.name || labels.infoDefaultTitle;
+    const metaParts = [];
+    if (item.duration && String(item.hide_duration) !== '1') {
+      metaParts.push(`<span>${escapeHtml(item.duration)} ${escapeHtml(labels.durationUnit)}</span>`);
+    }
+    metaParts.push(`<strong>${escapeHtml(formatPrice(item._price, item._currency, item._hasValidPrice))}</strong>`);
+    if (item._location && item._location.address) {
+      metaParts.push(`<span>${escapeHtml([item._location.name, item._location.address, item._location.city].filter(Boolean).join(', '))}</span>`);
+    }
+    popupMetaEl.innerHTML = metaParts.join(' &bull; ');
+
+    const html = sanitizeHtml(item.description || item.short_description || '');
+    popupBodyEl.innerHTML = html || '<p>Full consultation details will be provided upon booking.</p>';
+
+    if (item._bookable !== false) {
+      popupFooterEl.innerHTML = `
+        <a href="${escapeHtml(buildBookingHref(item))}" class="sb-book-btn" style="flex:0 0 auto;min-width:210px;">
+          <span>${escapeHtml(labels.book)}</span>
+          <span class="sb-book-btn-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+          </span>
+        </a>`;
+    } else {
+      popupFooterEl.innerHTML = '';
+    }
+
+    infoPopup.classList.add('active');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeInfoPopup() {
+    infoPopup.classList.remove('active');
+    document.body.style.overflow = '';
+  }
+
+  root.querySelector('[data-sb-popup-close]').addEventListener('click', closeInfoPopup);
+  infoPopup.addEventListener('click', (e) => { if (e.target === infoPopup) closeInfoPopup(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && infoPopup.classList.contains('active')) closeInfoPopup(); });
+
+  function updateSliderButtons() {
+    const maxScroll = trackEl.scrollWidth - trackEl.clientWidth;
+    if (maxScroll <= 6) {
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      prevBtn.style.display = 'none';
+      nextBtn.style.display = 'none';
+      return;
+    }
+    prevBtn.style.display = 'flex';
+    nextBtn.style.display = 'flex';
+    prevBtn.disabled = trackEl.scrollLeft <= 5;
+    nextBtn.disabled = trackEl.scrollLeft >= maxScroll - 5;
+  }
+
+  prevBtn.addEventListener('click', () => {
+    const card = trackEl.querySelector('.sb-card');
+    const step = card ? card.offsetWidth + 18 : 340;
+    trackEl.scrollBy({ left: -step, behavior: 'smooth' });
+  });
+  nextBtn.addEventListener('click', () => {
+    const card = trackEl.querySelector('.sb-card');
+    const step = card ? card.offsetWidth + 18 : 340;
+    trackEl.scrollBy({ left: step, behavior: 'smooth' });
+  });
+  trackEl.addEventListener('scroll', updateSliderButtons, { passive: true });
+  window.addEventListener('resize', updateSliderButtons);
+
+  function renderCards() {
+    const tab = activeTabs.find((t) => t.id === activeTabId) || activeTabs[0];
+    if (subtitleEl) {
+      subtitleEl.innerHTML = (tab && tab.subtitle) ? tab.subtitle : defaultSubtitleHtml;
+    }
+
+    const filtered = tab ? allItems.filter((item) => matchesTab(item, tab)) : allItems;
+    if (!filtered.length) {
+      trackEl.innerHTML = '';
+      stateEl.hidden = false;
+      stateEl.textContent = labels.empty;
+      updateSliderButtons();
+      return;
+    }
+
+    stateEl.hidden = true;
+    trackEl.innerHTML = filtered.map((item, idx) => {
+      const imgUrl = item._resolvedImage;
+      const isPkg = item._isPackage;
+      const isOnline = item._sessionType === 'online';
+      const badgeText = isPkg ? labels.pkg : (isOnline ? labels.online : labels.inPerson);
+      const badgeCls = isPkg ? 'status-package' : (isOnline ? 'status-online' : '');
+      const showDuration = item.duration && String(item.hide_duration) !== '1';
+      const priceText = formatPrice(item._price, item._currency, item._hasValidPrice);
+      const hasDesc = Boolean(item.description || item.short_description);
+
+      const mediaHtml = imgUrl
+        ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(item.name)}" class="sb-card-img" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+           <div class="sb-card-placeholder" style="display:none;" aria-hidden="true">
+             <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="18" rx="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+           </div>`
+        : `<div class="sb-card-placeholder" aria-hidden="true">
+             <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="18" rx="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+           </div>`;
+
+      const ctaHtml = item._bookable !== false
+        ? `<a href="${escapeHtml(buildBookingHref(item))}" class="sb-book-btn">
+             <span>${escapeHtml(labels.book)}</span>
+             <span class="sb-book-btn-icon" aria-hidden="true">
+               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+             </span>
+           </a>`
+        : `<button type="button" class="sb-book-btn" data-sb-info="${idx}">
+             <span>${escapeHtml(labels.packageCta)}</span>
+             <span class="sb-book-btn-icon" aria-hidden="true">
+               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+             </span>
+           </button>`;
+
+      return `
+        <article class="sb-card">
+          <div class="sb-card-img-wrap">
+            ${mediaHtml}
+            <span class="sb-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="sb-card-content">
+            <h3 class="sb-card-title" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
+            <div class="sb-detail-row">
+              <div class="sb-duration">
+                ${showDuration ? `
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                  <span>${escapeHtml(item.duration)} ${escapeHtml(labels.durationUnit)}</span>
+                ` : `<span>${escapeHtml(badgeText)}</span>`}
+              </div>
+              ${hasDesc ? `
+                <button type="button" class="sb-info-btn" aria-label="Details" data-sb-info="${idx}">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                </button>
+              ` : ''}
+            </div>
+            <div class="sb-card-footer">
+              <div class="sb-card-price">${escapeHtml(priceText)}</div>
+              ${ctaHtml}
+            </div>
+          </div>
+        </article>`;
+    }).join('');
+
+    trackEl.querySelectorAll('[data-sb-info]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-sb-info'));
+        if (filtered[idx]) openInfoPopup(filtered[idx]);
+      });
+    });
+
+    trackEl.scrollTo({ left: 0, behavior: 'auto' });
+    setTimeout(updateSliderButtons, 60);
+  }
+
+  function buildTabs() {
+    const merged = [...configuredTabs];
+    if (autoCategories && dynamicCategories.length) {
+      const seen = new Set(merged.map((t) => String(t.categoryMatch || t.label || '').trim().toLowerCase()));
+      for (const cat of dynamicCategories) {
+        const lower = String(cat.name || '').trim().toLowerCase();
+        if (!lower || seen.has(lower)) continue;
+        merged.push({ id: `cat-${cat.id}`, label: cat.name, subtitle: '', filterType: 'category', categoryMatch: cat.id, _auto: true });
+      }
+    }
+
+    activeTabs = merged.filter((tab) => {
+      if (tab.filterType === 'all') return true;
+      if (!hideEmptyTabs && !tab._auto) return true;
+      return allItems.some((item) => matchesTab(item, tab));
+    });
+    if (!activeTabs.length) activeTabs = [{ id: 'all', label: 'All Sessions', subtitle: '', filterType: 'all', categoryMatch: '' }];
+
+    activeTabId = activeTabs[0].id;
+    tabsEl.innerHTML = activeTabs.map((t) => `
+      <button type="button" class="sb-tab-btn${t.id === activeTabId ? ' active' : ''}" role="tab" aria-selected="${t.id === activeTabId}" data-sb-tab="${escapeHtml(t.id)}">${escapeHtml(t.label)}</button>
+    `).join('');
+
+    tabsEl.querySelectorAll('[data-sb-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTabId = btn.getAttribute('data-sb-tab');
+        tabsEl.querySelectorAll('[data-sb-tab]').forEach((b) => {
+          const active = b.getAttribute('data-sb-tab') === activeTabId;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        renderCards();
+      });
+    });
+  }
+
+  async function loadCatalog() {
+    stateEl.hidden = true;
+    try {
+      const reqs = [fetch(`${proxyBase}/services`, { headers: { Accept: 'application/json' }, cache: 'no-store' })];
+      if (includePackages) {
+        reqs.push(fetch(`${proxyBase}/packages`, { headers: { Accept: 'application/json' }, cache: 'no-store' }).catch(() => null));
+      }
+
+      const [svcRes, pkgRes] = await Promise.all(reqs);
+      let svcJson = null;
+      try {
+        svcJson = JSON.parse(await svcRes.text());
+      } catch (e) {
+        console.error('[SimplyBook Consultations] Non-JSON /services response:', svcRes.status, e);
+      }
+      if (!svcRes.ok || !svcJson || !svcJson.success) {
+        throw new Error((svcJson && svcJson.error) || 'Could not load consultations right now. Please try again shortly.');
+      }
+
+      const storeCurrency = svcJson.currency || 'USD';
+      dynamicCategories = Array.isArray(svcJson.categories) ? svcJson.categories : [];
+
+      const raw = svcJson.data || {};
+      const list = (Array.isArray(raw) ? raw : Object.values(raw))
+        .filter((s) => s && String(s.is_active) !== '0' && String(s.is_public) !== '0' && String(s.is_visible) !== '0')
+        .map((s) => {
+          const parsed = parseStrictPrice(s);
+          return {
+            ...s,
+            _price: parsed.value,
+            _hasValidPrice: parsed.valid,
+            _isFree: parsed.valid && parsed.value === 0,
+            _currency: s._currency || s.currency || storeCurrency,
+            _sessionType: resolveSessionType(s),
+            _isPackage: resolveIsPackage(s),
+            _resolvedImage: resolveImageUrl(s),
+            _bookable: parsed.valid && s._bookable !== false
+          };
+        })
+        .sort((a, b) => Number(a.position ?? 0) - Number(b.position ?? 0));
+
+      const seen = new Set(list.map((s) => `${s._itemType || 'service'}:${s.id}`));
+      const merged = [...list];
+
+      if (pkgRes && pkgRes.ok) {
+        let pkgJson = null;
+        try {
+          pkgJson = JSON.parse(await pkgRes.text());
+        } catch {}
+        if (pkgJson?.success && Array.isArray(pkgJson.data)) {
+          for (const pkg of pkgJson.data) {
+            const key = `${pkg._itemType || 'package'}:${pkg.id}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push({
+                ...pkg,
+                _resolvedImage: resolveImageUrl(pkg),
+                _isPackage: true
+              });
+            }
+          }
+        }
+      }
+
+      allItems = merged;
+      buildTabs();
+      renderCards();
+    } catch (err) {
+      trackEl.innerHTML = '';
+      stateEl.hidden = false;
+      stateEl.innerHTML = `<div>${escapeHtml(labels.empty)}</div><div style="font-size:13px;margin-top:6px;opacity:0.75;">${escapeHtml(err.message)}</div><button type="button" class="sb-retry-btn" data-sb-retry>Try Again</button>`;
+      const retry = stateEl.querySelector('[data-sb-retry]');
+      if (retry) retry.addEventListener('click', loadCatalog);
+      updateSliderButtons();
+    }
+  }
+
+  loadCatalog();
+})();
+</script>
+
+{% schema %}
+{
+  "name": "SimplyBook Consultations",
+  "tag": "section",
+  "class": "simplybook-consultations-section",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Section Headings"
+    },
+    {
+      "type": "richtext",
+      "id": "heading",
+      "label": "Main Heading",
+      "default": "<p>Meet Ayurveda, <strong>Wherever You Are</strong></p>"
+    },
+    {
+      "type": "richtext",
+      "id": "default_subtitle",
+      "label": "Default Subtitle",
+      "default": "<p>Meet our Vaidyas for an authentic Ayurvedic consultation. Receive a detailed health assessment and healing plan designed to restore your natural balance.</p>"
+    },
+    {
+      "type": "header",
+      "content": "App Proxy & Routing"
+    },
+    {
+      "type": "text",
+      "id": "proxy_base_path",
+      "label": "App Proxy Base Path",
+      "default": "/apps/booking",
+      "info": "Keep as /apps/booking unless your Shopify App Proxy subpath was changed."
+    },
+    {
+      "type": "url",
+      "id": "booking_page_url",
+      "label": "Booking Appointment Page URL",
+      "info": "Select your dedicated Shopify booking page (defaults to /pages/booking-appointment)."
+    },
+    {
+      "type": "header",
+      "content": "Catalog & Filter Behavior"
+    },
+    {
+      "type": "checkbox",
+      "id": "include_packages",
+      "label": "Include supported SimplyBook packages",
+      "default": false
+    },
+    {
+      "type": "checkbox",
+      "id": "auto_append_categories",
+      "label": "Auto-add SimplyBook categories",
+      "info": "Automatically append dynamic SimplyBook categories as filter tabs.",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "hide_empty_tabs",
+      "label": "Hide empty filter tabs",
+      "info": "Hide filter tabs that have zero matching services.",
+      "default": true
+    },
+    {
+      "type": "image_picker",
+      "id": "fallback_image",
+      "label": "Fallback Card Image"
+    },
+    {
+      "type": "header",
+      "content": "Card Buttons, Badges & Popup"
+    },
+    {
+      "type": "text",
+      "id": "book_button_label",
+      "label": "Book Button Label",
+      "default": "Book Session"
+    },
+    {
+      "type": "text",
+      "id": "package_cta_label",
+      "label": "Package Details Button Label",
+      "default": "View Details"
+    },
+    {
+      "type": "text",
+      "id": "online_badge_label",
+      "label": "Online Badge Label",
+      "default": "ONLINE"
+    },
+    {
+      "type": "text",
+      "id": "in_person_badge_label",
+      "label": "In-Person Badge Label",
+      "default": "In Person Sessions"
+    },
+    {
+      "type": "text",
+      "id": "package_badge_label",
+      "label": "Package Badge Label",
+      "default": "Package"
+    },
+    {
+      "type": "text",
+      "id": "duration_unit_label",
+      "label": "Duration Unit Label",
+      "default": "Minutes"
+    },
+    {
+      "type": "text",
+      "id": "free_label",
+      "label": "Free Price Label",
+      "default": "Free"
+    },
+    {
+      "type": "text",
+      "id": "empty_state_text",
+      "label": "Empty State Text",
+      "default": "No consultations are currently available."
+    },
+    {
+      "type": "text",
+      "id": "info_popup_title",
+      "label": "Default Info Popup Title",
+      "default": "Consultation Details"
+    },
+    {
+      "type": "header",
+      "content": "Appearance & Colors"
+    },
+    {
+      "type": "image_picker",
+      "id": "bg_image",
+      "label": "Banner Background Image"
+    },
+    {
+      "type": "color",
+      "id": "bg_color_1",
+      "label": "Banner Color 1",
+      "default": "#9b7653"
+    },
+    {
+      "type": "color",
+      "id": "bg_color_2",
+      "label": "Banner Color 2",
+      "default": "#b8956f"
+    },
+    {
+      "type": "color",
+      "id": "banner_text_color",
+      "label": "Banner Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "section_bg_color",
+      "label": "Lower Section Background",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "tab_bg_color",
+      "label": "Tabs Bar Background",
+      "default": "#915916"
+    },
+    {
+      "type": "color",
+      "id": "tab_active_bg_color",
+      "label": "Active Tab Background",
+      "default": "#b68448"
+    },
+    {
+      "type": "color",
+      "id": "tab_text_color",
+      "label": "Tab Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "card_bg_color",
+      "label": "Card Background Color",
+      "default": "#f7f6f5"
+    },
+    {
+      "type": "color",
+      "id": "text_primary_color",
+      "label": "Primary Text Color",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "cta_bg_color",
+      "label": "Book Button Background",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "cta_text_color",
+      "label": "Book Button Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "online_badge_color",
+      "label": "Online Badge Color",
+      "default": "#3b3b3b"
+    },
+    {
+      "type": "color",
+      "id": "in_person_badge_color",
+      "label": "In-Person Badge Color",
+      "default": "#5c7726"
+    },
+    {
+      "type": "color",
+      "id": "package_badge_color",
+      "label": "Package Badge Color",
+      "default": "#8b5e34"
+    },
+    {
+      "type": "range",
+      "id": "padding_top",
+      "label": "Top Padding",
+      "min": 24,
+      "max": 120,
+      "step": 4,
+      "unit": "px",
+      "default": 64
+    },
+    {
+      "type": "range",
+      "id": "padding_bottom",
+      "label": "Bottom Padding",
+      "min": 24,
+      "max": 120,
+      "step": 4,
+      "unit": "px",
+      "default": 64
+    }
+  ],
+  "blocks": [
+    {
+      "type": "filter_tab",
+      "name": "Filter Tab",
+      "settings": [
+        {
+          "type": "text",
+          "id": "label",
+          "label": "Tab Label",
+          "default": "All Sessions"
+        },
+        {
+          "type": "richtext",
+          "id": "subtitle",
+          "label": "Tab Subtitle",
+          "info": "Optional. Overrides the default subtitle when this tab is active."
+        },
+        {
+          "type": "select",
+          "id": "filter_type",
+          "label": "Filter Type",
+          "default": "all",
+          "options": [
+            { "value": "all", "label": "All Sessions" },
+            { "value": "in_person", "label": "In-Person Sessions" },
+            { "value": "online", "label": "Online Sessions" },
+            { "value": "packages", "label": "Packages" },
+            { "value": "category", "label": "SimplyBook Category" }
+          ]
+        },
+        {
+          "type": "text",
+          "id": "category_match",
+          "label": "Category ID or Name",
+          "info": "Only used when Filter Type is set to SimplyBook Category."
+        }
+      ]
+    }
+  ],
+  "presets": [
+    {
+      "name": "SimplyBook Consultations",
+      "blocks": [
+        {
+          "type": "filter_tab",
+          "settings": {
+            "label": "All Sessions",
+            "filter_type": "all"
+          }
+        },
+        {
+          "type": "filter_tab",
+          "settings": {
+            "label": "In Person Sessions",
+            "filter_type": "in_person"
+          }
+        },
+        {
+          "type": "filter_tab",
+          "settings": {
+            "label": "Online",
+            "filter_type": "online"
+          }
+        },
+        {
+          "type": "filter_tab",
+          "settings": {
+            "label": "Packages",
+            "filter_type": "packages"
+          }
+        }
+      ]
+    }
+  ]
+}
+{% endschema %}
