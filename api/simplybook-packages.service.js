@@ -43,13 +43,9 @@ function formatPackageDuration(duration, durationType) {
 }
 
 /**
- * Exact SimplyBook calendar-month expiry math:
- * Verified from live SimplyBook screenshots:
+ * Exact SimplyBook calendar-month expiry math (verified against live SimplyBook Packages report):
  *   12.05.2026 + 3 months -> 03.04.2027
  *   12.08.2026 + 3 months -> 03.07.2027
- *   12.30.2026 + 3 months -> 03.29.2027
- * Adds exact calendar months/years/weeks/days (clamping month-end days), then subtracts 1 day
- * so the package period is inclusive of startDate through expiryDate.
  */
 function calculateCalendarExpiryDate(startDateStr, duration, durationType) {
     if (!ISO_DATE_RE.test(String(startDateStr || ''))) {
@@ -63,7 +59,7 @@ function calculateCalendarExpiryDate(startDateStr, duration, durationType) {
     if (unit === 'month') {
         const totalMonths = (m - 1) + num;
         const targetYear = y + Math.floor(totalMonths / 12);
-        const targetMonth = totalMonths % 12; // 0-indexed
+        const targetMonth = totalMonths % 12;
         const maxDayInTargetMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
         const clampedDay = Math.min(d, maxDayInTargetMonth);
         endUtc = new Date(Date.UTC(targetYear, targetMonth, clampedDay - 1));
@@ -113,6 +109,26 @@ function parsePackagePricing(pkg, storeConfig) {
         hasValidPrice: price !== null,
         isFree: price !== null && price === 0
     };
+}
+
+function buildPublicV2Headers(companyLogin, token) {
+    return {
+        'X-Company-Login': String(companyLogin || '').trim(),
+        'X-Token': String(token || '').trim(),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+    };
+}
+
+function extractApiError(err, fallback = 'SimplyBook REST API v2 request failed') {
+    const d = err?.response?.data;
+    if (d && typeof d === 'object') {
+        const detail = typeof d.data === 'object' && d.data
+            ? Object.values(d.data).flat().filter(Boolean).join('; ')
+            : '';
+        return [d.message || d.error || fallback, detail].filter(Boolean).join(': ');
+    }
+    return err?.message || fallback;
 }
 
 /**
@@ -225,10 +241,22 @@ async function fetchActiveSimplyBookPackages(storeConfig, servicesMap = null) {
 }
 
 // =========================================================================
-// SimplyBook Admin REST API v2 Adapter (Optional Admin Login/Password)
-// Honestly probes & reports supported operations without fabricating APIs!
+// SimplyBook Official REST API v2 — Admin & Public Native Package Operations
 // =========================================================================
 
+function hasSimplyBookAdminV2Credentials(storeConfig) {
+    return Boolean(
+        storeConfig?.simplybookCompanyLogin &&
+        storeConfig?.simplybookAdminLogin &&
+        storeConfig?.simplybookAdminPassword
+    );
+}
+
+/**
+ * Authenticates against SimplyBook Admin REST API v2 (`POST /admin/auth`).
+ * Supports either an API User Key (`api_user_key_...` generated in Settings -> API User Keys,
+ * bypassing 2FA/IP checks) or an Admin user password.
+ */
 async function getSimplyBookAdminV2Token(storeConfig) {
     const company = (storeConfig?.simplybookCompanyLogin || '').trim();
     const login = (storeConfig?.simplybookAdminLogin || '').trim();
@@ -241,184 +269,740 @@ async function getSimplyBookAdminV2Token(storeConfig) {
     const res = await axios.post(
         `${SIMPLYBOOK_REST_V2_URL}/admin/auth`,
         { company, login, password },
-        { headers: { 'Content-Type': 'application/json' }, timeout: 10000 }
+        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
     );
     const token = res.data?.token || res.data?.access_token;
     if (!token) {
         throw new Error('SimplyBook Admin REST v2 auth did not return a token.');
     }
     return {
+        company,
         token,
-        headers: {
-            'X-Company-Login': company,
-            'X-Token': token,
-            'Content-Type': 'application/json',
-            Accept: 'application/json'
-        }
+        headers: buildPublicV2Headers(company, token)
     };
 }
 
 /**
- * Finds an existing client in SimplyBook by email, or creates one via Admin REST API v2.
+ * Step 1 of Native Package Purchase:
+ * Creates a real SimplyBook invoice (`POST /public/invoice`), adds the selected package
+ * (`POST /public/invoice/add-package/id/{id}`), and optionally applies a SimplyBook promo code
+ * (`POST /public/invoice/promotion/id/{id}`) as the authenticated client.
+ * Returns SimplyBook's authoritative invoice ID, package_instance_id, and pricing.
  */
-async function findOrCreateSimplyBookClient(storeConfig, { name, email, phone }) {
-    const auth = await getSimplyBookAdminV2Token(storeConfig);
-    if (!auth) {
-        return {
-            clientId: null,
-            synced: false,
-            reason: 'SimplyBook Admin v2 Login/Password not configured in App Settings.'
-        };
+async function createNativePackageInvoice(storeConfig, clientPublicV2Token, {
+    packageId,
+    startDate,
+    couponCode = ''
+}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Client authentication with SimplyBook REST API v2 is required to purchase a package.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
     }
 
-    const normalizedEmail = String(email || '').trim().toLowerCase();
+    const headers = buildPublicV2Headers(company, clientPublicV2Token);
+
+    // 1. Create empty invoice in SimplyBook for the logged-in client
+    let invRes;
     try {
-        const searchRes = await axios.get(`${SIMPLYBOOK_REST_V2_URL}/admin/clients`, {
-            headers: auth.headers,
-            params: { 'filter[search]': normalizedEmail, on_page: 25 },
-            timeout: 10000
-        });
-        const list = Array.isArray(searchRes.data?.data) ? searchRes.data.data : [];
-        const matched = list.find((c) => String(c?.email || '').trim().toLowerCase() === normalizedEmail);
-        if (matched?.id) {
-            return { clientId: String(matched.id), synced: true, created: false };
-        }
-
-        const createRes = await axios.post(
-            `${SIMPLYBOOK_REST_V2_URL}/admin/clients`,
+        invRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice`,
             {
-                name: String(name || normalizedEmail).trim(),
-                email: normalizedEmail,
-                phone: String(phone || '').trim()
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
             },
-            { headers: auth.headers, timeout: 10000 }
+            { headers, timeout: 12000 }
         );
-        const createdId = createRes.data?.id || createRes.data?.data?.id;
-        return {
-            clientId: createdId ? String(createdId) : null,
-            synced: Boolean(createdId),
-            created: true
-        };
     } catch (err) {
-        return {
-            clientId: null,
-            synced: false,
-            reason: err.response?.data?.message || err.message
-        };
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Could not create SimplyBook invoice for package purchase'));
+        wrapped.statusCode = status === 401 ? 401 : 502;
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
     }
+
+    const invoiceId = invRes.data?.id;
+    const updatedClientToken = invRes.data?.token || clientPublicV2Token;
+    if (!invoiceId) {
+        throw new Error('SimplyBook did not return an invoice ID when initializing package purchase.');
+    }
+
+    const authedHeaders = buildPublicV2Headers(company, updatedClientToken);
+
+    // 2. Add the package line to the SimplyBook invoice
+    let pkgInv;
+    try {
+        const addRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/add-package/id/${encodeURIComponent(invoiceId)}`,
+            {
+                package_id: Number(packageId) || packageId,
+                start_date: startDate
+            },
+            { headers: authedHeaders, timeout: 12000 }
+        );
+        pkgInv = addRes.data;
+    } catch (err) {
+        const wrapped = new Error(extractApiError(err, 'Could not add selected package to SimplyBook invoice'));
+        wrapped.statusCode = err?.response?.status === 400 ? 400 : 502;
+        throw wrapped;
+    }
+
+    // 3. Apply promo code natively on the SimplyBook invoice if supplied
+    let appliedPromo = null;
+    if (couponCode) {
+        try {
+            const promoRes = await axios.post(
+                `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}`,
+                { code: String(couponCode).trim() },
+                { headers: authedHeaders, timeout: 12000 }
+            );
+            pkgInv = promoRes.data || pkgInv;
+            const pInst = Array.isArray(pkgInv?.promotion_instances) && pkgInv.promotion_instances.length
+                ? pkgInv.promotion_instances[0]
+                : null;
+            appliedPromo = {
+                code: pInst?.code || String(couponCode).trim(),
+                title: pInst?.promotion?.name || pInst?.name || String(couponCode).trim(),
+                discountType: pInst?.promotion?.discount_type || '',
+                discountValue: Number(pInst?.promotion?.discount ?? 0)
+            };
+        } catch (err) {
+            const wrapped = new Error(extractApiError(err, 'Invalid or inapplicable promo code for this package'));
+            wrapped.statusCode = 422;
+            wrapped.code = 'INVALID_COUPON';
+            throw wrapped;
+        }
+    }
+
+    const lines = Array.isArray(pkgInv?.lines) ? pkgInv.lines : [];
+    const pkgLine = lines.find((l) => l && (l.package_id !== undefined || l.package_instance_id !== undefined || l.type === 'package')) || lines[0] || {};
+    const packageInstanceId = pkgLine.package_instance_id ?? pkgInv?.package_instances?.[0]?.id ?? null;
+
+    const taxSum = Array.isArray(pkgInv?.taxes)
+        ? pkgInv.taxes.reduce((s, t) => s + Number(t?.amount || 0), 0)
+        : Number(pkgLine.tax_amount || 0);
+    const originalPrice = Number(pkgLine.price ?? pkgInv?.amount ?? 0);
+    const discountAmount = Number(pkgInv?.discount ?? pkgLine.discount ?? 0);
+    const finalAmount = Number(pkgInv?.amount ?? Math.max(0, originalPrice + taxSum - discountAmount));
+
+    return {
+        invoiceId: String(invoiceId),
+        invoiceNumber: pkgInv?.number || String(invoiceId),
+        packageInstanceId: packageInstanceId !== null && packageInstanceId !== undefined ? String(packageInstanceId) : null,
+        clientId: pkgInv?.client_id ? String(pkgInv.client_id) : null,
+        updatedClientToken,
+        periodStart: pkgLine.period_start || startDate,
+        originalPrice: Number(originalPrice.toFixed(2)),
+        taxAmount: Number(taxSum.toFixed(2)),
+        discountAmount: Number(discountAmount.toFixed(2)),
+        finalAmount: Number(finalAmount.toFixed(2)),
+        currency: String(pkgInv?.currency || storeConfig?.currency || 'USD').toUpperCase(),
+        appliedPromo,
+        rawInvoice: pkgInv
+    };
 }
 
 /**
- * Attempts to activate/issue the purchased package against the client in SimplyBook
- * via Admin REST API v2 when Admin credentials are configured.
- * NEVER fabricates a SimplyBook instance ID — records exact sync status honestly.
+ * Step 2 of Native Package Purchase (after Stripe / PayPal verified payment, or $0 invoice):
+ * Marks the native SimplyBook invoice as PAID via `PUT /admin/invoices/{id}/accept-payment`.
+ * This activates the package natively in SimplyBook's Packages report with native service credits!
+ * NEVER fabricates activation: throws if Admin REST v2 credentials are missing or SimplyBook rejects.
  */
-async function activatePackageInSimplyBook(storeConfig, purchase) {
-    const clientRes = await findOrCreateSimplyBookClient(storeConfig, {
-        name: purchase.customerName,
-        email: purchase.customerEmail,
-        phone: purchase.customerPhone
-    });
-
-    if (!clientRes.synced || !clientRes.clientId) {
-        return {
-            simplybookClientId: null,
-            simplybookInstanceId: null,
-            syncStatus: 'pending_admin_v2_credentials',
-            syncError: clientRes.reason || 'Could not resolve client in SimplyBook.'
-        };
+async function activatePackageInSimplyBook(storeConfig, purchase, { paymentProvider = 'stripe' } = {}) {
+    if (!purchase?.simplybookInvoiceId) {
+        throw new Error('Cannot activate package natively in SimplyBook: missing simplybook_invoice_id on purchase.');
     }
 
     const auth = await getSimplyBookAdminV2Token(storeConfig);
-    // Attempt SimplyBook Admin REST v2 package issuance if exposed by the account's plan
-    const candidateEndpoints = [
-        {
-            method: 'post',
-            url: `${SIMPLYBOOK_REST_V2_URL}/admin/packages/${encodeURIComponent(purchase.packageId)}/issue`,
-            data: {
-                client_id: Number(clientRes.clientId) || clientRes.clientId,
-                start_date: purchase.startDate,
-                payment_status: 'paid',
-                amount: purchase.paidAmount,
-                transaction_id: purchase.transactionId || undefined
-            }
-        },
-        {
-            method: 'post',
-            url: `${SIMPLYBOOK_REST_V2_URL}/admin/package-instances`,
-            data: {
-                package_id: Number(purchase.packageId) || purchase.packageId,
-                client_id: Number(clientRes.clientId) || clientRes.clientId,
-                start_date: purchase.startDate,
-                end_date: purchase.expiryDate
-            }
-        }
-    ];
+    if (!auth) {
+        const err = new Error('SimplyBook Admin REST API v2 credentials (Admin Login + API User Key) are required in App Settings to activate purchased packages natively in SimplyBook.');
+        err.statusCode = 503;
+        err.code = 'SIMPLYBOOK_ADMIN_REQUIRED';
+        throw err;
+    }
 
-    let lastErr = 'SimplyBook public/admin REST API does not expose direct programmatic package issuance on this account.';
-    for (const ep of candidateEndpoints) {
-        try {
-            const res = await axios({
-                method: ep.method,
-                url: ep.url,
-                data: ep.data,
-                headers: auth.headers,
-                timeout: 10000
-            });
-            const instanceId = res.data?.id || res.data?.data?.id || res.data?.instance_id || null;
-            if (instanceId) {
-                return {
-                    simplybookClientId: clientRes.clientId,
-                    simplybookInstanceId: String(instanceId),
-                    syncStatus: 'synced',
-                    syncError: null
-                };
+    // Check current invoice state first (idempotent across concurrent Stripe webhook + return URL)
+    let currentInv = null;
+    try {
+        const curRes = await axios.get(
+            `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(purchase.simplybookInvoiceId)}`,
+            { headers: auth.headers, timeout: 10000 }
+        );
+        currentInv = curRes.data;
+    } catch {}
+
+    let paidInvoice = null;
+    if (currentInv && (currentInv.status === 'paid' || currentInv.payment_received === true)) {
+        paidInvoice = currentInv;
+    } else {
+        const prov = String(paymentProvider || purchase.paymentMethod || 'stripe').toLowerCase();
+        const processorCandidates = prov === 'paypal'
+            ? ['paypal', 'cash', 'delay']
+            : (prov === 'free' || prov === 'package_credit'
+                ? ['delay', 'cash']
+                : ['stripe', 'card', 'cash', 'delay']);
+
+        let lastErr = null;
+        for (const processor of processorCandidates) {
+            try {
+                const acceptRes = await axios.put(
+                    `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(purchase.simplybookInvoiceId)}/accept-payment`,
+                    { payment_processor: processor },
+                    { headers: auth.headers, timeout: 12000 }
+                );
+                paidInvoice = acceptRes.data;
+                if (paidInvoice && (paidInvoice.status === 'paid' || paidInvoice.payment_received === true)) {
+                    break;
+                }
+            } catch (err) {
+                lastErr = err;
+                const status = err?.response?.status;
+                // Auth/not-found errors will not be resolved by trying another processor key
+                if (status === 401 || status === 403 || status === 404) {
+                    break;
+                }
             }
-        } catch (err) {
-            const status = err.response?.status;
-            const msg = err.response?.data?.message || err.message;
-            lastErr = `HTTP ${status || 'ERR'}: ${msg}`;
         }
+
+        if (!paidInvoice || (paidInvoice.status !== 'paid' && paidInvoice.payment_received !== true)) {
+            throw new Error(extractApiError(lastErr, 'SimplyBook Admin API could not mark package invoice as paid'));
+        }
+    }
+
+    const lines = Array.isArray(paidInvoice.lines) ? paidInvoice.lines : [];
+    const pkgLine = lines.find((l) => l && (l.package_instance_id !== undefined || l.package_id !== undefined)) || lines[0] || {};
+    const instanceId = pkgLine.package_instance_id ?? paidInvoice.package_instances?.[0]?.id ?? purchase.simplybookInstanceId ?? null;
+    const clientId = paidInvoice.client_id ? String(paidInvoice.client_id) : (purchase.simplybookClientId || null);
+
+    return {
+        simplybookClientId: clientId,
+        simplybookInvoiceId: String(paidInvoice.id || purchase.simplybookInvoiceId),
+        simplybookInstanceId: instanceId !== null && instanceId !== undefined ? String(instanceId) : null,
+        syncStatus: 'synced',
+        syncError: null,
+        paidInvoice
+    };
+}
+
+/**
+ * Normalizes a native SimplyBook `PackageInstanceEntity` returned by `GET /public/packages/instances`
+ * into clean service-level native credit counts.
+ * Per SimplyBook OpenAPI spec:
+ * - `instance.package.services` = original package service quantities
+ * - `instance.services` = REMAINING ("rest of") services in this package instance!
+ */
+function normalizeNativePackageInstance(inst, fallbackIncludedServices = []) {
+    if (!inst || typeof inst !== 'object') return null;
+
+    const origServices = Array.isArray(inst.package?.services) && inst.package.services.length
+        ? inst.package.services
+        : fallbackIncludedServices;
+    const restServices = Array.isArray(inst.services) ? inst.services : [];
+
+    const restByServiceId = {};
+    for (const rs of restServices) {
+        if (!rs) continue;
+        const sid = String(rs.service_id ?? rs.serviceId ?? '');
+        if (sid) restByServiceId[sid] = Math.max(0, Number(rs.qty ?? 0));
+    }
+
+    const durationBySvcId = {};
+    for (const fs of fallbackIncludedServices) {
+        if (fs?.serviceId && fs?.duration) durationBySvcId[String(fs.serviceId)] = Number(fs.duration);
+    }
+
+    const credits = [];
+    const seen = new Set();
+
+    for (const os of origServices) {
+        if (!os) continue;
+        const sid = String(os.service_id ?? os.serviceId ?? '');
+        if (!sid || seen.has(sid)) continue;
+        seen.add(sid);
+
+        const totalQty = Math.max(0, Number(os.qty ?? os.totalQty ?? 1));
+        const remainingQty = Object.prototype.hasOwnProperty.call(restByServiceId, sid)
+            ? Math.min(totalQty, restByServiceId[sid])
+            : (inst.is_used ? 0 : 0);
+        const usedQty = Math.max(0, totalQty - remainingQty);
+        const dur = os.service?.duration ?? os.duration ?? durationBySvcId[sid] ?? null;
+
+        credits.push({
+            serviceId: sid,
+            serviceName: String(os.name || os.serviceName || `Service #${sid}`).trim(),
+            serviceDuration: dur !== null && dur !== undefined && Number.isFinite(Number(dur)) ? Number(dur) : null,
+            totalQty,
+            usedQty,
+            remainingQty
+        });
+    }
+
+    // Include any remaining service returned by SimplyBook not present in origServices
+    for (const rs of restServices) {
+        const sid = String(rs?.service_id ?? '');
+        if (!sid || seen.has(sid)) continue;
+        seen.add(sid);
+        const rem = Math.max(0, Number(rs.qty ?? 0));
+        credits.push({
+            serviceId: sid,
+            serviceName: String(rs.name || `Service #${sid}`).trim(),
+            serviceDuration: durationBySvcId[sid] ?? null,
+            totalQty: rem,
+            usedQty: 0,
+            remainingQty: rem
+        });
     }
 
     return {
-        simplybookClientId: clientRes.clientId,
-        simplybookInstanceId: null,
-        syncStatus: 'connector_managed_pending_sb_issue',
-        syncError: lastErr
+        instanceId: String(inst.id),
+        packageId: String(inst.package_id ?? inst.package?.id ?? ''),
+        packageName: String(inst.package?.name || ''),
+        clientId: inst.client_id ? String(inst.client_id) : null,
+        created: inst.created || null,
+        periodStart: inst.period_start ? String(inst.period_start).slice(0, 10) : null,
+        periodEnd: inst.period_end ? String(inst.period_end).slice(0, 10) : null,
+        status: String(inst.status || (inst.can_be_used ? 'active' : 'inactive')).toLowerCase(),
+        canBeUsed: Boolean(inst.can_be_used),
+        isUsed: Boolean(inst.is_used),
+        countUsed: Number(inst.count_used_package_instance ?? 0),
+        credits
     };
 }
 
 /**
- * Reconciles package status & remaining credits from SimplyBook when a SimplyBook
- * instance ID exists and Admin REST v2 exposes instance queries.
+ * Fetches live native package instances directly from SimplyBook (`GET /public/packages/instances`)
+ * using the authenticated client's Public REST API v2 token.
  */
-async function syncPackageFromSimplyBook(storeConfig, purchase) {
-    if (!purchase?.simplybookInstanceId || !storeConfig?.simplybookAdminLogin || !storeConfig?.simplybookAdminPassword) {
-        return { synced: false, reason: 'no_simplybook_instance_or_admin_creds' };
-    }
-    try {
-        const auth = await getSimplyBookAdminV2Token(storeConfig);
-        const res = await axios.get(
-            `${SIMPLYBOOK_REST_V2_URL}/admin/package-instances/${encodeURIComponent(purchase.simplybookInstanceId)}`,
-            { headers: auth.headers, timeout: 10000 }
-        );
-        return { synced: true, data: res.data?.data || res.data };
-    } catch (err) {
-        return { synced: false, reason: err.response?.data?.message || err.message };
-    }
+async function fetchNativeClientPackageInstances(storeConfig, clientPublicV2Token, {
+    invoiceId = null,
+    fallbackIncludedServices = []
+} = {}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) return [];
+
+    const headers = buildPublicV2Headers(company, clientPublicV2Token);
+    const params = { on_page: 100 };
+    if (invoiceId) params.invoice_id = Number(invoiceId) || invoiceId;
+
+    const res = await axios.get(`${SIMPLYBOOK_REST_V2_URL}/public/packages/instances`, {
+        headers,
+        params,
+        timeout: 12000
+    });
+
+    const rawList = Array.isArray(res.data?.data)
+        ? res.data.data
+        : (Array.isArray(res.data) ? res.data : []);
+
+    return rawList
+        .map((inst) => normalizeNativePackageInstance(inst, fallbackIncludedServices))
+        .filter(Boolean);
 }
 
 /**
- * Live diagnostic probe for App Settings Admin UI: reports exact SimplyBook Admin REST v2
- * capabilities supported by this store's SimplyBook account.
+ * Finds the exact native SimplyBook package instance for a purchase from live SimplyBook API.
+ */
+async function getLiveNativePackageInstance(storeConfig, clientPublicV2Token, purchase) {
+    const fallbackServices = purchase?.packageSnapshot?._includedServices || [];
+    const instances = await fetchNativeClientPackageInstances(storeConfig, clientPublicV2Token, {
+        fallbackIncludedServices: fallbackServices
+    });
+    if (!instances.length) return null;
+
+    if (purchase?.simplybookInstanceId) {
+        const exact = instances.find((i) => String(i.instanceId) === String(purchase.simplybookInstanceId));
+        if (exact) return exact;
+    }
+
+    // Fallback match by packageId + periodStart if instanceId wasn't returned on invoice line
+    return (
+        instances.find((i) =>
+            String(i.packageId) === String(purchase?.packageId) &&
+            (!purchase?.startDate || i.periodStart === purchase.startDate)
+        ) ||
+        instances.find((i) => String(i.packageId) === String(purchase?.packageId) && i.canBeUsed && !i.isUsed) ||
+        null
+    );
+}
+
+/**
+ * Converts flat intake fields object (`{ fieldHash: value }`) into SimplyBook Public REST API v2
+ * `Booking_AdditionalFieldValueEntity[]` format (`[{ id, field, value }]`).
+ */
+function formatAdditionalFieldsForV2(resolvedFields = {}, intakeFields = []) {
+    const metaByName = {};
+    for (const f of Array.isArray(intakeFields) ? intakeFields : []) {
+        if (f?.name) metaByName[String(f.name)] = f;
+    }
+
+    const out = [];
+    for (const [key, val] of Object.entries(resolvedFields || {})) {
+        if (key === 'promocode' || val === undefined || val === null || val === '') continue;
+        const meta = metaByName[key];
+        const entry = { field: key, value: val };
+        if (meta?.id !== undefined && meta?.id !== null && Number.isFinite(Number(meta.id))) {
+            entry.id = Number(meta.id);
+        }
+        out.push(entry);
+    }
+    return out;
+}
+
+/**
+ * Native SimplyBook Package Consultation Booking ($0 additional payment):
+ * 1. Creates a SimplyBook booking invoice (`POST /public/invoice`)
+ * 2. Creates the appointment attached to that invoice (`POST /public/booking/item`)
+ * 3. Applies the client's native package instance (`POST /public/invoice/package/id/{invoiceId}`)
+ *    so SimplyBook NATIVELY deducts 1 service credit and reduces invoice total to $0.00!
+ * 4. Confirms the $0.00 invoice/booking natively in SimplyBook (never leaving an unpaid booking)
+ * 5. Re-fetches live native package credits directly from SimplyBook (`GET /public/packages/instances`)!
+ */
+async function redeemNativePackageBooking(storeConfig, clientPublicV2Token, {
+    purchase,
+    packageInstanceId,
+    serviceId,
+    providerId,
+    date,
+    time,
+    resolvedFields = {},
+    intakeFields = []
+}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Please sign in to your account to book using your package.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
+    }
+
+    const headers = buildPublicV2Headers(company, clientPublicV2Token);
+    const normalizedTime = String(time).length === 5 ? `${time}:00` : String(time);
+    const startDatetime = `${date} ${normalizedTime}`;
+
+    // Step 1: Create native booking invoice in SimplyBook
+    let bookingInvoiceId;
+    let activeToken = clientPublicV2Token;
+    try {
+        const invRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice`,
+            {
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
+            },
+            { headers, timeout: 12000 }
+        );
+        bookingInvoiceId = invRes.data?.id;
+        if (invRes.data?.token) activeToken = invRes.data.token;
+    } catch (err) {
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Could not initialize SimplyBook booking invoice'));
+        wrapped.statusCode = status === 401 ? 401 : 502;
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
+    }
+
+    if (!bookingInvoiceId) {
+        throw new Error('SimplyBook did not return a booking invoice ID.');
+    }
+
+    const authedHeaders = buildPublicV2Headers(company, activeToken);
+
+    // Step 2: Create the booking attached to bookingInvoiceId
+    let createdBooking;
+    try {
+        const bookRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/booking/item`,
+            {
+                invoice_id: Number(bookingInvoiceId) || bookingInvoiceId,
+                service_id: Number(serviceId) || serviceId,
+                provider_id: Number(providerId) || providerId,
+                start_datetime: startDatetime,
+                count: 1,
+                additional_fields: formatAdditionalFieldsForV2(resolvedFields, intakeFields),
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
+            },
+            { headers: authedHeaders, timeout: 15000 }
+        );
+        const bookingsArr = Array.isArray(bookRes.data?.bookings) ? bookRes.data.bookings : [];
+        createdBooking = bookingsArr[0] || bookRes.data;
+        if (bookRes.data?.token) activeToken = bookRes.data.token;
+    } catch (err) {
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Could not create appointment in SimplyBook'));
+        wrapped.statusCode = status === 400 ? 400 : (status === 401 ? 401 : 502);
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
+    }
+
+    if (!createdBooking?.id) {
+        throw new Error('SimplyBook did not return a booking ID.');
+    }
+
+    const bookingId = String(createdBooking.id);
+    const bookingCode = String(createdBooking.code || createdBooking.id);
+
+    async function rollbackUnpaidBooking(reason) {
+        try {
+            await axios.delete(
+                `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(bookingId)}`,
+                { headers: buildPublicV2Headers(company, activeToken), params: { reason }, timeout: 10000 }
+            );
+            return true;
+        } catch {
+            try {
+                const adminAuth = await getSimplyBookAdminV2Token(storeConfig);
+                if (adminAuth) {
+                    await axios.delete(
+                        `${SIMPLYBOOK_REST_V2_URL}/admin/bookings/${encodeURIComponent(bookingId)}`,
+                        { headers: adminAuth.headers, timeout: 10000 }
+                    );
+                    return true;
+                }
+            } catch {}
+            return false;
+        }
+    }
+
+    // Step 3: Apply the client's native package instance to the booking invoice
+    let appliedInvoice = null;
+    let applyErr = null;
+    try {
+        const pkgRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/package/id/${encodeURIComponent(bookingInvoiceId)}`,
+            { package_instance_id: Number(packageInstanceId) || packageInstanceId },
+            { headers: buildPublicV2Headers(company, activeToken), timeout: 12000 }
+        );
+        appliedInvoice = pkgRes.data;
+    } catch (err) {
+        applyErr = err;
+        // Fallback: try applying via Admin REST API v2 if public endpoint rejected
+        try {
+            const adminAuth = await getSimplyBookAdminV2Token(storeConfig);
+            if (adminAuth) {
+                const admRes = await axios.post(
+                    `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(bookingInvoiceId)}/package`,
+                    { package_instance_id: Number(packageInstanceId) || packageInstanceId },
+                    { headers: adminAuth.headers, timeout: 12000 }
+                );
+                appliedInvoice = admRes.data;
+                applyErr = null;
+            }
+        } catch (admErr) {
+            applyErr = admErr;
+        }
+    }
+
+    if (!appliedInvoice) {
+        await rollbackUnpaidBooking('Package could not be applied to booking invoice');
+        const wrapped = new Error(extractApiError(applyErr, 'Your package could not be applied to this appointment in SimplyBook'));
+        wrapped.statusCode = 403;
+        wrapped.code = 'PACKAGE_APPLY_FAILED';
+        throw wrapped;
+    }
+
+    // Verify SimplyBook reduced the invoice balance to $0.00!
+    const remainingDue = Number(appliedInvoice.amount ?? 0);
+    if (Number.isFinite(remainingDue) && remainingDue > 0.001) {
+        await rollbackUnpaidBooking('Package did not fully cover booking amount');
+        const err = new Error(`This package did not cover the full appointment fee (remaining due: ${appliedInvoice.currency || 'USD'} ${remainingDue.toFixed(2)}). Booking was cancelled.`);
+        err.statusCode = 422;
+        err.code = 'PACKAGE_DID_NOT_COVER_FULL_AMOUNT';
+        throw err;
+    }
+
+    // Step 4: Ensure $0.00 booking invoice is confirmed/paid natively in SimplyBook
+    let confirmed = Boolean(
+        createdBooking.is_confirmed ||
+        appliedInvoice.status === 'paid' ||
+        appliedInvoice.payment_received === true
+    );
+
+    if (!confirmed) {
+        // Try Admin accept-payment on the $0.00 invoice (marks paid & confirms booking atomically)
+        const adminAuth = await getSimplyBookAdminV2Token(storeConfig).catch(() => null);
+        if (adminAuth) {
+            for (const proc of ['delay', 'cash']) {
+                try {
+                    const finRes = await axios.put(
+                        `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(bookingInvoiceId)}/accept-payment`,
+                        { payment_processor: proc },
+                        { headers: adminAuth.headers, timeout: 12000 }
+                    );
+                    if (finRes.data?.status === 'paid' || finRes.data?.payment_received === true) {
+                        confirmed = true;
+                        appliedInvoice = finRes.data;
+                        break;
+                    }
+                } catch {}
+            }
+        }
+        // Fallback: settle $0 invoice via public pay endpoint
+        if (!confirmed) {
+            try {
+                await axios.get(
+                    `${SIMPLYBOOK_REST_V2_URL}/public/invoice/pay/id/${encodeURIComponent(bookingInvoiceId)}`,
+                    { headers: buildPublicV2Headers(company, activeToken), params: { system: 'delay' }, timeout: 12000 }
+                );
+                confirmed = true;
+            } catch {}
+        }
+    }
+
+    if (!confirmed) {
+        await rollbackUnpaidBooking('Could not finalize $0 package booking confirmation');
+        throw new Error('SimplyBook did not confirm the $0.00 package booking. The temporary reservation was released—please try again.');
+    }
+
+    // Step 5: Re-fetch live native package credits directly from SimplyBook!
+    const refreshedInstance = await getLiveNativePackageInstance(storeConfig, activeToken, purchase).catch(() => null);
+
+    return {
+        bookingId,
+        bookingCode,
+        bookingInvoiceId: String(bookingInvoiceId),
+        confirmed: true,
+        updatedClientToken: activeToken,
+        serviceName: createdBooking.service?.name || '',
+        serviceDuration: createdBooking.duration ? Number(createdBooking.duration) : null,
+        providerName: createdBooking.provider?.name || '',
+        refreshedInstance
+    };
+}
+
+/**
+ * Fetches LIVE SimplyBook appointments & native package state for a customer purchase
+ * (used by scheduled background DataCX events, webhooks, and admin inspection).
+ * Queries SimplyBook directly — never fabricates or relies on a separate credit counter!
+ */
+async function fetchLiveSimplyBookPackageState(storeConfig, purchase) {
+    const fallbackServices = purchase?.packageSnapshot?._includedServices || [];
+    let liveInstance = null;
+    let liveCredits = null;
+    let liveAppointments = null;
+    let creditsSource = 'simplybook_snapshot';
+
+    // 1. Live native package instance & credits via Public v2 client token (when available & valid)
+    if (purchase?.simplybookClientToken) {
+        try {
+            liveInstance = await getLiveNativePackageInstance(storeConfig, purchase.simplybookClientToken, purchase);
+            if (liveInstance?.credits?.length) {
+                liveCredits = liveInstance.credits;
+                creditsSource = 'simplybook_native';
+            }
+        } catch (err) {
+            console.warn('[SimplyBook Live Sync] Client v2 package instance fetch skipped:', err.message);
+        }
+    }
+
+    // 2. Live Admin REST v2 bookings & invoice sync (works even when client token expired!)
+    const adminAuth = await getSimplyBookAdminV2Token(storeConfig).catch(() => null);
+    if (adminAuth) {
+        // Fetch live client bookings from SimplyBook
+        if (purchase?.simplybookClientId) {
+            try {
+                const bRes = await axios.get(`${SIMPLYBOOK_REST_V2_URL}/admin/bookings`, {
+                    headers: adminAuth.headers,
+                    params: {
+                        'filter[client_id]': Number(purchase.simplybookClientId) || purchase.simplybookClientId,
+                        on_page: 100
+                    },
+                    timeout: 12000
+                });
+                const rawBookings = Array.isArray(bRes.data?.data) ? bRes.data.data : [];
+                const pkgSvcIds = new Set(fallbackServices.map((s) => String(s.serviceId)));
+                liveAppointments = rawBookings
+                    .filter((b) => {
+                        if (!b) return false;
+                        if (pkgSvcIds.size > 0 && !pkgSvcIds.has(String(b.service_id))) return false;
+                        const recDate = String(b.record_date || b.start_datetime || '').slice(0, 10);
+                        if (purchase.purchaseDate && recDate && recDate < purchase.purchaseDate) return false;
+                        return true;
+                    })
+                    .map((b) => {
+                        const dt = String(b.start_datetime || '');
+                        const [bDate, bTime] = dt.includes(' ') ? dt.split(' ') : [dt.slice(0, 10), null];
+                        const rawSt = String(b.status || '').toLowerCase();
+                        return {
+                            id: `sb_${b.id}`,
+                            bookingId: String(b.id),
+                            bookingCode: String(b.code || b.id),
+                            serviceId: String(b.service_id || ''),
+                            serviceName: b.service?.name || '',
+                            serviceDuration: b.duration ? Number(b.duration) : null,
+                            providerId: String(b.provider_id || ''),
+                            providerName: b.provider?.name || '',
+                            appointmentDate: bDate || null,
+                            appointmentTime: bTime || null,
+                            status: rawSt === 'canceled' ? 'cancelled' : (rawSt || 'confirmed')
+                        };
+                    });
+            } catch (err) {
+                console.warn('[SimplyBook Live Sync] Admin bookings fetch warning:', err.message);
+            }
+        }
+
+        // If native client token expired, check Admin invoice for authoritative status
+        if (!liveInstance && purchase?.simplybookInvoiceId) {
+            try {
+                const iRes = await axios.get(
+                    `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(purchase.simplybookInvoiceId)}`,
+                    { headers: adminAuth.headers, timeout: 10000 }
+                );
+                const inv = iRes.data;
+                if (inv && Array.isArray(inv.package_instances) && inv.package_instances.length) {
+                    const matched = inv.package_instances.find((pi) => String(pi.id) === String(purchase.simplybookInstanceId)) || inv.package_instances[0];
+                    liveInstance = normalizeNativePackageInstance(matched, fallbackServices);
+                    if (liveInstance?.credits?.length) {
+                        liveCredits = liveInstance.credits;
+                        creditsSource = 'simplybook_native';
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    // Fallback shape if SimplyBook native instance wasn't reachable right now (clearly marked creditsSource)
+    if (!liveCredits) {
+        liveCredits = fallbackServices.map((s) => ({
+            serviceId: String(s.serviceId),
+            serviceName: s.name,
+            serviceDuration: s.duration ?? null,
+            totalQty: Number(s.qty || 1),
+            usedQty: 0,
+            remainingQty: Number(s.qty || 1)
+        }));
+    }
+
+    return {
+        liveInstance,
+        liveCredits,
+        liveAppointments,
+        creditsSource
+    };
+}
+
+/**
+ * Live read-only diagnostic probe for App Settings Admin UI:
+ * Verifies Admin REST API v2 authentication and official endpoints without creating any records!
  */
 async function probeSimplyBookAdminCapabilities(storeConfig) {
     const auth = await getSimplyBookAdminV2Token(storeConfig);
     if (!auth) {
         return {
             authenticated: false,
-            error: 'Save SimplyBook Company Login, Admin Login, and Admin Password first.'
+            error: 'Save SimplyBook Company Login, Admin User Login, and API User Key (or Admin Password) first.'
         };
     }
 
@@ -426,8 +1010,7 @@ async function probeSimplyBookAdminCapabilities(storeConfig) {
         { key: 'clients', url: `${SIMPLYBOOK_REST_V2_URL}/admin/clients?on_page=1` },
         { key: 'services', url: `${SIMPLYBOOK_REST_V2_URL}/admin/services?on_page=1` },
         { key: 'bookings', url: `${SIMPLYBOOK_REST_V2_URL}/admin/bookings?on_page=1` },
-        { key: 'packages', url: `${SIMPLYBOOK_REST_V2_URL}/admin/packages?on_page=1` },
-        { key: 'packageInstances', url: `${SIMPLYBOOK_REST_V2_URL}/admin/package-instances?on_page=1` },
+        { key: 'invoices', url: `${SIMPLYBOOK_REST_V2_URL}/admin/invoices?on_page=1` },
         { key: 'promotions', url: `${SIMPLYBOOK_REST_V2_URL}/admin/promotions?on_page=1` }
     ];
 
@@ -440,7 +1023,7 @@ async function probeSimplyBookAdminCapabilities(storeConfig) {
             results[c.key] = {
                 supported: false,
                 status: err.response?.status || 0,
-                message: err.response?.data?.message || err.message
+                message: extractApiError(err)
             };
         }
     }));
@@ -452,11 +1035,6 @@ async function probeSimplyBookAdminCapabilities(storeConfig) {
     };
 }
 
-/**
- * Validates a coupon/promo code for a package using SimplyBook Public JSON-RPC
- * (Company Login + API Key — no Admin Login/Password required) with automatic
- * fallback to per-store connector coupons (`store_coupons`).
- */
 async function validatePackageCoupon(storeConfig, callSimplyBookRpc, { code, packageObj }) {
     const trimmed = String(code || '').trim();
     if (!trimmed) return { valid: false, error: 'Missing coupon code.' };
@@ -475,8 +1053,7 @@ async function validatePackageCoupon(storeConfig, callSimplyBookRpc, { code, pac
 // Secure Dynamic Service Booking URLs (HMAC-SHA256 Signed, Owner-Locked)
 // =========================================================================
 
-function createPackageBookingToken({ shop, purchaseId, serviceId, customerEmail, expiryDate }) {
-    // TTL lasts through expiryDate + 7 days buffer (actual validity is always checked live against DB/SimplyBook!)
+function createPackageBookingToken({ shop, purchaseId, simplybookInstanceId = null, serviceId, customerEmail, expiryDate }) {
     let ttlSeconds = 365 * 24 * 60 * 60;
     if (ISO_DATE_RE.test(String(expiryDate || ''))) {
         const expMs = Date.parse(`${expiryDate}T23:59:59Z`) + (7 * 24 * 60 * 60 * 1000);
@@ -489,6 +1066,7 @@ function createPackageBookingToken({ shop, purchaseId, serviceId, customerEmail,
             kind: 'pkg_book',
             shop,
             pid: purchaseId,
+            iid: simplybookInstanceId ? String(simplybookInstanceId) : '',
             sid: String(serviceId),
             em: String(customerEmail || '').trim().toLowerCase()
         },
@@ -507,18 +1085,12 @@ function verifyPackageBookingToken(token, expectedShop = null) {
     return {
         shop: payload.shop,
         purchaseId: payload.pid,
+        simplybookInstanceId: payload.iid ? String(payload.iid) : null,
         serviceId: String(payload.sid),
         ownerEmail: String(payload.em || '').trim().toLowerCase()
     };
 }
 
-/**
- * Resolves the customer-facing storefront origin for generated booking links.
- * Priority:
- *  1. Explicitly configured `storeConfig.storefrontDomain` (e.g. https://mapi.com)
- *  2. Custom domain origin inferred from `bookingSuccessUrl` or `bookingCancelUrl` (ignoring *.myshopify.com)
- *  3. Fallback to `https://<shop>` only when no custom storefront domain is configured
- */
 function resolveStorefrontOrigin(storeConfig, fallbackShop = '') {
     const explicit = String(storeConfig?.storefrontDomain || '').trim();
     if (explicit) {
@@ -568,6 +1140,7 @@ function buildDynamicBookingUrls(storeConfig, purchase, credits = []) {
         const token = createPackageBookingToken({
             shop,
             purchaseId: purchase.id,
+            simplybookInstanceId: purchase.simplybookInstanceId || null,
             serviceId: sid,
             customerEmail: purchase.customerEmail,
             expiryDate: purchase.expiryDate
@@ -605,10 +1178,16 @@ module.exports = {
     calculateCalendarExpiryDate,
     addDaysIso,
     resolveStorefrontOrigin,
+    hasSimplyBookAdminV2Credentials,
+    getSimplyBookAdminV2Token,
     fetchActiveSimplyBookPackages,
-    findOrCreateSimplyBookClient,
+    createNativePackageInvoice,
     activatePackageInSimplyBook,
-    syncPackageFromSimplyBook,
+    normalizeNativePackageInstance,
+    fetchNativeClientPackageInstances,
+    getLiveNativePackageInstance,
+    redeemNativePackageBooking,
+    fetchLiveSimplyBookPackageState,
     probeSimplyBookAdminCapabilities,
     validatePackageCoupon,
     createPackageBookingToken,

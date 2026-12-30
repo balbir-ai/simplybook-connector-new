@@ -1,6 +1,8 @@
 const crypto = require('crypto');
-const { signToken, verifyToken } = require('./crypto');
+const axios = require('axios');
+const { signToken, verifyToken, encryptSecret, decryptSecret } = require('./crypto');
 
+const SIMPLYBOOK_REST_V2_URL = 'https://user-api-v2.simplybook.me';
 const CLIENT_COOKIE_NAME = 'sb_client_session';
 const SHORT_SESSION_TTL = 8 * 60 * 60;       // 8 hours
 const REMEMBER_SESSION_TTL = 30 * 24 * 60 * 60; // 30 days
@@ -58,6 +60,57 @@ async function isClientLoginRequired(storeConfig, callSimplyBook) {
 }
 
 /**
+ * Obtains a Public REST API v2 token via POST /public/auth/token (Company Login + API Key).
+ */
+async function getSimplyBookPublicV2Token(storeConfig) {
+    const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
+    const key = String(storeConfig?.simplybookApiKey || '').trim();
+    if (!company || !key) return null;
+
+    const res = await axios.post(
+        `${SIMPLYBOOK_REST_V2_URL}/public/auth/token`,
+        { company, key },
+        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 10000 }
+    );
+    const token = res.data?.token || '';
+    return token ? { company, token } : null;
+}
+
+/**
+ * Authenticates an existing client on SimplyBook Public REST API v2 (`POST /public/clients/login`)
+ * to obtain a client-scoped X-Token (remember=true gives 30-day lifetime).
+ * Required for native SimplyBook v2 invoice creation, package purchase, native package instances,
+ * and prepaid package booking redemption.
+ */
+async function loginSimplyBookPublicV2Client(storeConfig, { email, password, remember = true }) {
+    try {
+        const pub = await getSimplyBookPublicV2Token(storeConfig);
+        if (!pub) return null;
+        const res = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/clients/login`,
+            {
+                login: String(email || '').trim().toLowerCase(),
+                password: String(password || ''),
+                remember: Boolean(remember)
+            },
+            {
+                headers: {
+                    'X-Company-Login': pub.company,
+                    'X-Token': pub.token,
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json'
+                },
+                timeout: 10000
+            }
+        );
+        return res.data?.token || null;
+    } catch (err) {
+        console.warn('[SimplyBook v2 Client Login] Warning:', err.response?.data?.message || err.message);
+        return null;
+    }
+}
+
+/**
  * Authenticates an existing client directly against SimplyBook Public JSON-RPC
  * (`getClientInfoByLoginPassword`). Uses ONLY Company Login + API Key.
  * Never persists the customer's plaintext password.
@@ -97,7 +150,14 @@ async function loginSimplyBookClient(storeConfig, callSimplyBook, { email, passw
         throw err;
     }
 
-    return client;
+    // Also obtain SimplyBook Public REST API v2 client token for native package & invoice endpoints
+    const publicV2Token = await loginSimplyBookPublicV2Client(storeConfig, {
+        email: cleanEmail,
+        password: rawPassword,
+        remember: true
+    });
+
+    return { ...client, publicV2Token: publicV2Token || null };
 }
 
 /**
@@ -198,7 +258,14 @@ async function registerSimplyBookClient(storeConfig, callSimplyBook, {
         throw err;
     }
 
-    return client;
+    // Obtain SimplyBook Public REST API v2 client token right after registration (never storing password)
+    const publicV2Token = client.publicV2Token || (await loginSimplyBookPublicV2Client(storeConfig, {
+        email: cleanEmail,
+        password: rawPassword,
+        remember: true
+    }));
+
+    return { ...client, publicV2Token: publicV2Token || null };
 }
 
 /**
@@ -237,6 +304,7 @@ function issueClientSession(res, {
     shop,
     clientId,
     clientHash,
+    publicV2Token = null,
     name,
     email,
     phone,
@@ -250,6 +318,7 @@ function issueClientSession(res, {
             shop: String(shop || ''),
             cid: String(clientId),
             ch: String(clientHash || ''),
+            p2t: publicV2Token ? encryptSecret(String(publicV2Token)) : '',
             nm: String(name || ''),
             em: String(email || '').trim().toLowerCase(),
             ph: String(phone || ''),
@@ -312,6 +381,7 @@ function readClientSession(req, expectedShop = null) {
         shop: payload.shop || '',
         clientId: String(payload.cid),
         clientHash: String(payload.ch || ''),
+        publicV2Token: payload.p2t ? decryptSecret(payload.p2t) : null,
         name: String(payload.nm || ''),
         email: String(payload.em || '').trim().toLowerCase(),
         phone: String(payload.ph || ''),
@@ -363,6 +433,8 @@ module.exports = {
     CLIENT_COOKIE_NAME,
     computeSimplyBookClientSign,
     isClientLoginRequired,
+    getSimplyBookPublicV2Token,
+    loginSimplyBookPublicV2Client,
     loginSimplyBookClient,
     registerSimplyBookClient,
     remindSimplyBookClientPassword,

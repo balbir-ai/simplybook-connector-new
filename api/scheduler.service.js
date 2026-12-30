@@ -2,7 +2,6 @@ const { getStoreSettings } = require('./db');
 const {
     getPackagePurchase,
     updatePackagePurchase,
-    getServiceCredits,
     listPackageRedemptions,
     updatePackageRedemption,
     listActiveExpiredPurchases,
@@ -16,7 +15,11 @@ const {
     cancelPendingScheduledEvents,
     getScheduledEvent
 } = require('./packages.db');
-const { addDaysIso, calculateCalendarExpiryDate } = require('./simplybook-packages.service');
+const {
+    addDaysIso,
+    calculateCalendarExpiryDate,
+    fetchLiveSimplyBookPackageState
+} = require('./simplybook-packages.service');
 const {
     buildDatacxTrackPayload,
     buildConsultationDatacxPayload,
@@ -254,6 +257,7 @@ async function scheduleEventsForPackagePurchase(storeConfig, purchase, { dispatc
 async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference, {
     redemption = null,
     credits = null,
+    creditsSource = null,
     redemptions = null,
     dedupeSuffix = null
 } = {}) {
@@ -273,10 +277,24 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
         return { dispatched: 0, sent: 0 };
     }
 
-    const [liveCredits, liveRedemptions] = await Promise.all([
-        credits ? Promise.resolve(credits) : getServiceCredits(purchase.id),
-        redemptions ? Promise.resolve(redemptions) : listPackageRedemptions(purchase.id)
-    ]);
+    let liveCredits = credits;
+    let liveCreditsSource = creditsSource || 'simplybook_native';
+    let liveRedemptions = redemptions;
+    if (!liveCredits || !liveRedemptions) {
+        const [sbState, localReds] = await Promise.all([
+            fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null),
+            liveRedemptions ? Promise.resolve(liveRedemptions) : listPackageRedemptions(purchase.id)
+        ]);
+        if (!liveCredits) {
+            liveCredits = sbState?.liveCredits || [];
+            liveCreditsSource = sbState?.creditsSource || 'simplybook_snapshot';
+        }
+        if (!liveRedemptions) {
+            liveRedemptions = Array.isArray(sbState?.liveAppointments) && sbState.liveAppointments.length
+                ? sbState.liveAppointments
+                : localReds;
+        }
+    }
 
     const todayStr = getTodayInTimezone(purchase.storeTimezone);
     let sent = 0;
@@ -302,6 +320,7 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
                 storeConfig,
                 purchase,
                 credits: liveCredits,
+                creditsSource: liveCreditsSource,
                 redemption,
                 redemptions: liveRedemptions,
                 rule,
@@ -330,9 +349,13 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
 
 /**
  * Enqueues appointment_date rules and dispatches appointment_booked + package_credits_updated
- * lifecycle events when a customer redeems a package credit.
+ * lifecycle events using LIVE SimplyBook native credits & appointments.
  */
-async function scheduleEventsForAppointment(storeConfig, purchase, redemption, { dispatchImmediate = true } = {}) {
+async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
+    dispatchImmediate = true,
+    liveCredits = null,
+    creditsSource = 'simplybook_native'
+} = {}) {
     const shop = storeConfig.shop || purchase.shop;
     const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
     const created = [];
@@ -360,21 +383,27 @@ async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
         }
     }
 
-    const [credits, redemptions] = await Promise.all([
-        getServiceCredits(purchase.id),
+    const [sbState, localReds] = await Promise.all([
+        liveCredits ? Promise.resolve(null) : fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null),
         listPackageRedemptions(purchase.id)
     ]);
+    const credits = liveCredits || sbState?.liveCredits || [];
+    const resolvedSource = liveCredits ? creditsSource : (sbState?.creditsSource || 'simplybook_snapshot');
+    const redemptions = Array.isArray(sbState?.liveAppointments) && sbState.liveAppointments.length
+        ? sbState.liveAppointments
+        : localReds;
 
-    // Immediately emit appointment_booked & package_credits_updated lifecycle events
     const bookedLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'appointment_booked', {
         redemption,
         credits,
+        creditsSource: resolvedSource,
         redemptions,
         dedupeSuffix: `booked:${redemption.id}`
     });
     const creditsLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'package_credits_updated', {
         redemption,
         credits,
+        creditsSource: resolvedSource,
         redemptions,
         dedupeSuffix: `credits:${redemption.id}:booked`
     });
@@ -489,11 +518,21 @@ async function executeClaimedScheduledEvent(ev) {
         return { outcome: 'skipped', reason: 'package_expired' };
     }
 
-    // ALWAYS pull fresh live credits & appointment redemptions at execution time
-    const [credits, redemptions] = await Promise.all([
-        getServiceCredits(purchase.id),
+    // ALWAYS pull fresh LIVE native credits & appointments directly from SimplyBook at execution time
+    const [sbState, localRedemptions] = await Promise.all([
+        fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null),
         listPackageRedemptions(purchase.id)
     ]);
+    const credits = sbState?.liveCredits || [];
+    const creditsSource = sbState?.creditsSource || 'simplybook_snapshot';
+    const redemptions = Array.isArray(sbState?.liveAppointments) && sbState.liveAppointments.length
+        ? sbState.liveAppointments
+        : localRedemptions;
+
+    if (sbState?.liveInstance) {
+        if (sbState.liveInstance.periodStart) purchase.startDate = sbState.liveInstance.periodStart;
+        if (sbState.liveInstance.periodEnd) purchase.expiryDate = sbState.liveInstance.periodEnd;
+    }
 
     if (rule.skipIfExhausted === true) {
         const remainingForRule = rule.serviceId
@@ -525,6 +564,7 @@ async function executeClaimedScheduledEvent(ev) {
         storeConfig,
         purchase,
         credits,
+        creditsSource,
         redemption,
         redemptions,
         rule,

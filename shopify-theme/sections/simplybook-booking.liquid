@@ -2474,18 +2474,21 @@
     if (promoWrapEl) promoWrapEl.hidden = Boolean(pkgRed);
 
     if (pkgRed) {
+      const remLabel = pkgRed.requiresLogin || pkgRed.service.remainingCredits === null
+        ? 'Sign in to verify SimplyBook credits'
+        : `${pkgRed.service.remainingCredits} of ${pkgRed.service.totalCredits} remaining (SimplyBook)`;
       sumLinesEl.innerHTML = `
         <div class="sbb-summary-line"><span class="sbb-summary-label">Package:</span><span class="sbb-summary-val">${escapeHtml(pkgRed.purchase.packageName)}</span></div>
         <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryDate)}</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(state.selectedDate))}</span></div>
         <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryTime)}</span><span class="sbb-summary-val">${escapeHtml(formatTimeAmPm(state.selectedTime))}${state.companyTimezone ? ` (${escapeHtml(state.companyTimezone.replace(/_/g, ' '))})` : ''}</span></div>
         <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryProvider)}</span><span class="sbb-summary-val">${escapeHtml(state.selectedProvider?.name || '-')}</span></div>
-        <div class="sbb-summary-line"><span class="sbb-summary-label">Credits:</span><span class="sbb-summary-val">${escapeHtml(String(pkgRed.service.remainingCredits))} of ${escapeHtml(String(pkgRed.service.totalCredits))} remaining</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Credits:</span><span class="sbb-summary-val">${escapeHtml(remLabel)}</span></div>
         <div class="sbb-summary-line"><span class="sbb-summary-label">Valid Through:</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(pkgRed.purchase.expiryDate))}</span></div>
       `;
       sumTotalEl.textContent = '$0.00';
       state.selectedGateway = 'package_credit';
-      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;"><strong>Covered by your ${escapeHtml(pkgRed.purchase.packageName)}.</strong> 1 consultation credit will be redeemed—no additional payment is required.</div>`;
-      submitTextEl.textContent = 'Confirm Using Package Credit';
+      gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;"><strong>Covered by your ${escapeHtml(pkgRed.purchase.packageName)}.</strong> Your SimplyBook package credit will be applied natively—no additional payment is required.</div>`;
+      submitTextEl.textContent = pkgRed.requiresLogin ? 'Sign In & Confirm Using Package' : 'Confirm Using Package Credit';
       submitBtn.disabled = state.isSubmitting;
       return;
     }
@@ -2845,6 +2848,31 @@
       return;
     }
 
+    // If signed in while redeeming a package link, re-verify live native SimplyBook credits immediately!
+    if (state.packageRedemption?.token) {
+      try {
+        const vRes = await fetch(`${proxyBase}/package-booking/verify?pkg_token=${encodeURIComponent(state.packageRedemption.token)}`, {
+          headers: clientAuthHeaders(),
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
+        const vJson = await parseJsonSafely(vRes, 'package-verify-after-auth');
+        if (!vJson || !vJson.success) {
+          closeAuthModal();
+          showAlert('err', (vJson && vJson.error) || 'Could not verify your SimplyBook package credits.');
+          return;
+        }
+        state.packageRedemption = {
+          token: state.packageRedemption.token,
+          purchase: vJson.purchase,
+          service: vJson.service,
+          requiresLogin: false
+        };
+        renderPackageBanner();
+        if (state.step === 3) renderStep3();
+      } catch {}
+    }
+
     closeAuthModal();
     if (shouldContinue) {
       await executeBookingPayment();
@@ -3139,6 +3167,27 @@
     await executeBookingPayment();
   });
 
+  function renderPackageBanner() {
+    if (!pkgBannerEl || !state.packageRedemption) return;
+    const pr = state.packageRedemption;
+    const pillHtml = pr.requiresLogin || pr.service.remainingCredits === null
+      ? '<button type="button" class="sbb-pkg-banner-pill" style="border:0;cursor:pointer;" data-sbb-pkg-signin-btn>Sign In to Verify Credits</button>'
+      : `<span class="sbb-pkg-banner-pill">${escapeHtml(String(pr.service.remainingCredits))} of ${escapeHtml(String(pr.service.totalCredits))} Credits Left</span>`;
+    pkgBannerEl.innerHTML = `
+      <div>
+        <strong>${escapeHtml(pr.purchase.packageName)}</strong> &mdash; Booking <strong>${escapeHtml(pr.service.serviceName)}</strong>
+        <div style="font-size:12.5px;color:#7d6b61;margin-top:2px;">
+          Package Owner: ${escapeHtml(pr.purchase.ownerName)} (${escapeHtml(pr.purchase.ownerEmailHint)}) &bull; Valid ${escapeHtml(pr.purchase.startDate)} to ${escapeHtml(pr.purchase.expiryDate)}
+        </div>
+      </div>
+      ${pillHtml}`;
+    pkgBannerEl.hidden = false;
+    const signInBtn = pkgBannerEl.querySelector('[data-sbb-pkg-signin-btn]');
+    if (signInBtn) {
+      signInBtn.addEventListener('click', () => openAuthModal(false));
+    }
+  }
+
   async function init() {
     renderWeekdayHeaders();
     regForm.querySelector('[name="fullName"]').value = state.clientData.name;
@@ -3188,20 +3237,11 @@
         state.packageRedemption = {
           token: pkgToken,
           purchase: pkgJson.purchase,
-          service: pkgJson.service
+          service: pkgJson.service,
+          requiresLogin: Boolean(pkgJson.requiresLogin)
         };
         reqServiceId = String(pkgJson.service.serviceId);
-        if (pkgBannerEl) {
-          pkgBannerEl.innerHTML = `
-            <div>
-              <strong>${escapeHtml(pkgJson.purchase.packageName)}</strong> &mdash; Booking <strong>${escapeHtml(pkgJson.service.serviceName)}</strong>
-              <div style="font-size:12.5px;color:#7d6b61;margin-top:2px;">
-                Package Owner: ${escapeHtml(pkgJson.purchase.ownerName)} (${escapeHtml(pkgJson.purchase.ownerEmailHint)}) &bull; Valid ${escapeHtml(pkgJson.purchase.startDate)} to ${escapeHtml(pkgJson.purchase.expiryDate)}
-              </div>
-            </div>
-            <span class="sbb-pkg-banner-pill">${escapeHtml(String(pkgJson.service.remainingCredits))} of ${escapeHtml(String(pkgJson.service.totalCredits))} Credits Left</span>`;
-          pkgBannerEl.hidden = false;
-        }
+        renderPackageBanner();
         if (!regForm.querySelector('[name="fullName"]').value && pkgJson.purchase.ownerName) {
           regForm.querySelector('[name="fullName"]').value = pkgJson.purchase.ownerName;
           state.clientData.name = pkgJson.purchase.ownerName;

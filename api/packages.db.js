@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { getPool, ensureSchema } = require('./db');
+const { encryptSecret, decryptSecret } = require('./crypto');
 
 // Ephemeral in-memory stores for local/unit test environments without PostgreSQL
 const mem = {
@@ -42,7 +43,9 @@ function mapPurchaseRow(r) {
         customerPhone: r.customer_phone || '',
         shopifyCustomerId: r.shopify_customer_id || null,
         simplybookClientId: r.simplybook_client_id || null,
+        simplybookInvoiceId: r.simplybook_invoice_id || null,
         simplybookInstanceId: r.simplybook_instance_id || null,
+        simplybookClientToken: r.simplybook_client_token_enc ? decryptSecret(r.simplybook_client_token_enc) : null,
         simplybookSyncStatus: r.simplybook_sync_status || 'not_synced',
         simplybookSyncError: r.simplybook_sync_error || null,
         purchaseDate: toIsoDate(r.purchase_date),
@@ -204,7 +207,9 @@ async function createPackagePurchase(data) {
         customer_phone: data.customerPhone || '',
         shopify_customer_id: data.shopifyCustomerId || null,
         simplybook_client_id: data.simplybookClientId || null,
-        simplybook_instance_id: data.simplybookInstanceId || null,
+        simplybook_invoice_id: data.simplybookInvoiceId ? String(data.simplybookInvoiceId) : null,
+        simplybook_instance_id: data.simplybookInstanceId ? String(data.simplybookInstanceId) : null,
+        simplybook_client_token_enc: data.simplybookClientToken ? encryptSecret(String(data.simplybookClientToken)) : null,
         simplybook_sync_status: data.simplybookSyncStatus || 'not_synced',
         simplybook_sync_error: data.simplybookSyncError || null,
         purchase_date: data.purchaseDate || null,
@@ -242,19 +247,21 @@ async function createPackagePurchase(data) {
         `INSERT INTO package_purchases (
             id, shop, package_id, package_name, package_duration, package_duration_type,
             status, customer_name, customer_email, customer_phone, shopify_customer_id,
-            simplybook_client_id, simplybook_instance_id, simplybook_sync_status, simplybook_sync_error,
+            simplybook_client_id, simplybook_invoice_id, simplybook_instance_id, simplybook_client_token_enc,
+            simplybook_sync_status, simplybook_sync_error,
             purchase_date, start_date, expiry_date, store_timezone,
             original_price, tax_amount, discount_amount, final_amount, paid_amount, currency,
             coupon_applied, coupon_code, coupon_title, discount_type, discount_value,
             payment_method, payment_status, transaction_id, payment_session_id, package_snapshot_json
         ) VALUES (
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-            $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35
+            $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37
         ) RETURNING *`,
         [
             row.id, row.shop, row.package_id, row.package_name, row.package_duration, row.package_duration_type,
             row.status, row.customer_name, row.customer_email, row.customer_phone, row.shopify_customer_id,
-            row.simplybook_client_id, row.simplybook_instance_id, row.simplybook_sync_status, row.simplybook_sync_error,
+            row.simplybook_client_id, row.simplybook_invoice_id, row.simplybook_instance_id, row.simplybook_client_token_enc,
+            row.simplybook_sync_status, row.simplybook_sync_error,
             row.purchase_date, row.start_date, row.expiry_date, row.store_timezone,
             row.original_price, row.tax_amount, row.discount_amount, row.final_amount, row.paid_amount, row.currency,
             row.coupon_applied, row.coupon_code, row.coupon_title, row.discount_type, row.discount_value,
@@ -286,7 +293,9 @@ async function updatePackagePurchase(purchaseId, patch = {}) {
         status: 'status',
         shopifyCustomerId: 'shopify_customer_id',
         simplybookClientId: 'simplybook_client_id',
+        simplybookInvoiceId: 'simplybook_invoice_id',
         simplybookInstanceId: 'simplybook_instance_id',
+        simplybookClientTokenEnc: 'simplybook_client_token_enc',
         simplybookSyncStatus: 'simplybook_sync_status',
         simplybookSyncError: 'simplybook_sync_error',
         purchaseDate: 'purchase_date',
@@ -299,12 +308,20 @@ async function updatePackagePurchase(purchaseId, patch = {}) {
         paymentSessionId: 'payment_session_id'
     };
 
+    const normalizedPatch = { ...patch };
+    if (normalizedPatch.simplybookClientToken !== undefined) {
+        normalizedPatch.simplybookClientTokenEnc = normalizedPatch.simplybookClientToken
+            ? encryptSecret(String(normalizedPatch.simplybookClientToken))
+            : null;
+        delete normalizedPatch.simplybookClientToken;
+    }
+
     const db = getPool();
     if (!db) {
         const cur = mem.purchases.get(purchaseId);
         if (!cur) return null;
         for (const [k, col] of Object.entries(mapField)) {
-            if (patch[k] !== undefined) cur[col] = patch[k];
+            if (normalizedPatch[k] !== undefined) cur[col] = normalizedPatch[k];
         }
         cur.updated_at = new Date().toISOString();
         mem.purchases.set(purchaseId, cur);
@@ -316,9 +333,9 @@ async function updatePackagePurchase(purchaseId, patch = {}) {
     const vals = [purchaseId];
     let idx = 2;
     for (const [k, col] of Object.entries(mapField)) {
-        if (patch[k] !== undefined) {
+        if (normalizedPatch[k] !== undefined) {
             sets.push(`${col} = $${idx++}`);
-            vals.push(patch[k]);
+            vals.push(normalizedPatch[k]);
         }
     }
     if (!sets.length) return getPackagePurchase(purchaseId);

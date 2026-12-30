@@ -1627,6 +1627,15 @@
         })
       });
       const json = await parseJsonSafely(res);
+      if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth)) {
+        savePkgClientToken('', false);
+        pkgAuth.authenticated = false;
+        pkgAuth.client = null;
+        renderPkgAuthBar();
+        syncCustomerFieldsVisibility();
+        openPkgAuthModal(true);
+        return;
+      }
       if (!json || !res.ok || !json.success) {
         throw new Error((json && json.error) || 'Unable to start package checkout right now. Please try again.');
       }

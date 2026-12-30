@@ -13,6 +13,7 @@ const {
     requireAdminApiAuth
 } = require('./shopify');
 const { getPaymentProvidersStatus } = require('./payments');
+const { probeSimplyBookAdminCapabilities } = require('./simplybook-packages.service');
 
 const settingsRouter = express.Router();
 const SIMPLYBOOK_URL = 'https://user-api.simplybook.me';
@@ -131,6 +132,7 @@ function renderSettingsPage(shop) {
 
     <div class="status-row" id="statusBadges">
       <span class="badge" id="badgeSimplybook">SimplyBook: Loading...</span>
+      <span class="badge" id="badgeSimplybookAdmin">Admin REST v2: Loading...</span>
       <span class="badge" id="badgeStripe">Stripe: Loading...</span>
       <span class="badge" id="badgePayPal">PayPal: Loading...</span>
     </div>
@@ -200,6 +202,28 @@ function renderSettingsPage(shop) {
         <div style="margin-top: 12px;">
           <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection</button>
         </div>
+
+        <hr style="border:0;border-top:1px solid #e1e3e5;margin:18px 0 14px;" />
+        <h3 style="margin:0 0 4px;font-size:14.5px;">SimplyBook Admin REST API v2 (Required for Native Package Activation)</h3>
+        <p class="desc" style="margin-bottom:12px;">Required so Stripe/PayPal package purchases activate natively in SimplyBook's <strong>Packages report</strong> (<code>PUT /admin/invoices/{id}/accept-payment</code>) and scheduled DataCX events read live SimplyBook appointments. Recommended: generate a dedicated <strong>API User Key</strong> (<code>api_user_key_...</code>) in SimplyBook <em>Settings &rarr; API User Keys</em> (bypasses 2FA/IP checks).</p>
+        <div class="grid">
+          <div class="field">
+            <label for="simplybookAdminLogin">SimplyBook Admin User Login</label>
+            <input id="simplybookAdminLogin" name="simplybookAdminLogin" type="text" placeholder="admin_login" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="simplybookAdminPassword">API User Key (<code>api_user_key_...</code>) or Admin Password</label>
+            <input id="simplybookAdminPassword" name="simplybookAdminPassword" type="password" placeholder="api_user_key_... (recommended)" autocomplete="new-password" />
+            <div class="meta">
+              <span id="simplybookAdminPasswordStatus">Not saved</span>
+              <label class="clear-opt hidden" id="clearSimplybookAdminPasswordWrap"><input type="checkbox" id="clearSimplybookAdminPassword" /> Clear</label>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top: 10px;">
+          <button type="button" class="btn-secondary" id="testSimplybookAdminBtn">Test Admin REST v2 Connection (Read-Only)</button>
+        </div>
+
         <div class="field" style="margin-top: 14px;">
           <label>SimplyBook Booking Lifecycle Webhook URL (create / change / cancel)</label>
           <div class="copy-box">
@@ -328,6 +352,7 @@ function renderSettingsPage(shop) {
       document.getElementById('bookingCancelUrl').value = s.bookingCancelUrl || '';
       document.getElementById('currency').value = s.currency || 'EUR';
       document.getElementById('simplybookCompanyLogin').value = s.simplybookCompanyLogin || '';
+      document.getElementById('simplybookAdminLogin').value = s.simplybookAdminLogin || '';
       document.getElementById('simplybookCountryFieldHash').value = s.simplybookCountryFieldHash || '';
       document.getElementById('paypalClientId').value = s.paypalClientId || '';
       document.getElementById('paypalWebhookId').value = s.paypalWebhookId || '';
@@ -335,6 +360,7 @@ function renderSettingsPage(shop) {
 
       setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
       setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
+      setSecretUI('simplybookAdminPassword', s.hasSimplybookAdminPassword, s.simplybookAdminPasswordMasked);
       setSecretUI('shopifyMultipassSecret', s.hasShopifyMultipassSecret, s.shopifyMultipassSecretMasked);
       setSecretUI('stripeSecretKey', s.hasStripeSecretKey, s.stripeSecretKeyMasked);
       setSecretUI('stripeWebhookSecret', s.hasStripeWebhookSecret, s.stripeWebhookSecretMasked);
@@ -344,6 +370,11 @@ function renderSettingsPage(shop) {
       const bSb = document.getElementById('badgeSimplybook');
       bSb.textContent = sbOk ? 'SimplyBook: Configured' : 'SimplyBook: Incomplete';
       bSb.className = 'badge' + (sbOk ? ' ok' : '');
+
+      const sbAdmOk = Boolean(s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword);
+      const bAdm = document.getElementById('badgeSimplybookAdmin');
+      bAdm.textContent = sbAdmOk ? 'Admin REST v2: Configured' : 'Admin REST v2: Not Configured';
+      bAdm.className = 'badge' + (sbAdmOk ? ' ok' : '');
 
       const bSt = document.getElementById('badgeStripe');
       bSt.textContent = s.hasStripeSecretKey ? ('Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)')) : 'Stripe: Not Configured';
@@ -384,6 +415,9 @@ function renderSettingsPage(shop) {
         bookingCancelUrl: document.getElementById('bookingCancelUrl').value.trim(),
         currency: document.getElementById('currency').value.trim().toUpperCase(),
         simplybookCompanyLogin: document.getElementById('simplybookCompanyLogin').value.trim(),
+        simplybookAdminLogin: document.getElementById('simplybookAdminLogin').value.trim(),
+        simplybookAdminPassword: document.getElementById('simplybookAdminPassword').value.trim(),
+        clearSimplybookAdminPassword: document.getElementById('clearSimplybookAdminPassword').checked,
         simplybookCountryFieldHash: document.getElementById('simplybookCountryFieldHash').value.trim(),
         shopifyMultipassSecret: document.getElementById('shopifyMultipassSecret').value.trim(),
         clearShopifyMultipassSecret: document.getElementById('clearShopifyMultipassSecret').checked,
@@ -448,6 +482,31 @@ function renderSettingsPage(shop) {
       } finally {
         btn.disabled = false;
         btn.textContent = 'Test Saved SimplyBook Connection';
+      }
+    });
+
+    document.getElementById('testSimplybookAdminBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('testSimplybookAdminBtn');
+      btn.disabled = true;
+      btn.textContent = 'Testing Admin REST v2...';
+      try {
+        const res = await fetch('/api/admin/settings/test-simplybook-admin', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          credentials: 'same-origin'
+        });
+        const data = await res.json();
+        if (res.ok && data.success && data.probe?.authenticated) {
+          const caps = Object.entries(data.probe.capabilities || {}).map(([k, v]) => k + ':' + (v.supported ? 'OK' : 'HTTP ' + v.status)).join(', ');
+          showAlert('ok', 'SimplyBook Admin REST v2 verified for ' + data.probe.companyLogin + ' (' + caps + ').');
+        } else {
+          showAlert('err', data.error || data.probe?.error || 'SimplyBook Admin REST v2 connection failed.');
+        }
+      } catch (err) {
+        showAlert('err', 'Admin REST v2 test error: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Test Admin REST v2 Connection (Read-Only)';
       }
     });
 
@@ -534,6 +593,23 @@ settingsRouter.post('/api/admin/settings/test-simplybook', requireAdminApiAuth, 
         return res.status(500).json({
             success: false,
             error: `SimplyBook test failed: ${error.message}`
+        });
+    }
+});
+
+// Admin API: read-only test of saved SimplyBook Admin REST v2 credentials (creates zero records)
+settingsRouter.post('/api/admin/settings/test-simplybook-admin', requireAdminApiAuth, async (req, res) => {
+    try {
+        const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        const probe = await probeSimplyBookAdminCapabilities(storeConfig);
+        if (!probe.authenticated) {
+            return res.status(400).json({ success: false, error: probe.error, probe });
+        }
+        return res.json({ success: true, probe });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            error: `SimplyBook Admin REST v2 test failed: ${error.response?.data?.message || error.message}`
         });
     }
 });

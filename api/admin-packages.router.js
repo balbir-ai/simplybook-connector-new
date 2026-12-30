@@ -6,7 +6,7 @@ const {
 } = require('./db');
 const {
     listPackagePurchases,
-    getServiceCredits,
+    getPackagePurchase,
     listPackageRedemptions,
     listAutomationRules,
     getAutomationRule,
@@ -17,6 +17,7 @@ const {
 } = require('./packages.db');
 const {
     fetchActiveSimplyBookPackages,
+    fetchLiveSimplyBookPackageState,
     buildDynamicBookingUrls,
     resolveStorefrontOrigin
 } = require('./simplybook-packages.service');
@@ -214,8 +215,14 @@ function renderAutomationPage(shop) {
         <h2>DataCX Event Tracking &amp; Storefront URLs</h2>
         <p class="desc">Configure per-store DataCX endpoint, encrypted credentials, and the customer-facing domain used for dynamic consultation booking links.</p>
         <form id="datacxForm">
-          <div class="chk-row">
-            <label><input type="checkbox" id="datacxEnabled" /> <strong>Enable Live DataCX Event Delivery for this Store</strong></label>
+          <div class="field">
+            <label for="datacxDeliveryMode">DataCX Automatic Event Delivery Mode</label>
+            <select id="datacxDeliveryMode">
+              <option value="off">Disabled (Production OFF — manual Test button only)</option>
+              <option value="test">Safe Test Delivery Mode (Production OFF — sends real purchase/booking events tagged is_test_event: true)</option>
+              <option value="live">Live Production Delivery (Production ON)</option>
+            </select>
+            <div class="hint">Keep on <strong>Disabled</strong> or <strong>Safe Test Delivery Mode</strong> during Stripe Test / PayPal Sandbox testing so production Brevo automations are never triggered prematurely.</div>
           </div>
           <div class="grid">
             <div class="field">
@@ -740,7 +747,7 @@ function renderAutomationPage(shop) {
         document.getElementById('filterService').innerHTML = svcOpts;
 
         const s = setRes.settings || {};
-        document.getElementById('datacxEnabled').checked = Boolean(s.datacxEnabled);
+        document.getElementById('datacxDeliveryMode').value = s.datacxEnabled ? 'live' : (s.datacxTestMode ? 'test' : 'off');
         document.getElementById('storefrontDomain').value = s.storefrontDomain || '';
         document.getElementById('datacxEndpoint').value = s.datacxEndpoint || 'https://cdp.d8a.cx/v1/track';
         document.getElementById('bookingPagePath').value = s.bookingPagePath || '/pages/booking-appointment';
@@ -772,18 +779,28 @@ function renderAutomationPage(shop) {
             : '<span style="color:#666;">None booked yet</span>';
           return '<tr>' +
             '<td><strong>' + esc(p.customerName) + '</strong><br/>' + esc(p.customerEmail) + '<br/><span style="color:#666;">' + esc(p.customerPhone) + '</span></td>' +
-            '<td><strong>' + esc(p.packageName) + '</strong><br/>' + esc(p.startDate) + ' &rarr; ' + esc(p.expiryDate) + '</td>' +
+            '<td><strong>' + esc(p.packageName) + '</strong><br/>' + esc(p.startDate) + ' &rarr; ' + esc(p.expiryDate) +
+              (p.simplybookInvoiceId ? '<br/><span style="color:#666;">SB Inv #' + esc(p.simplybookInvoiceId) + (p.simplybookInstanceId ? ' &bull; Inst #' + esc(p.simplybookInstanceId) : '') + '</span>' : '') + '</td>' +
             '<td>' + esc(p.currency) + ' ' + Number(p.paidAmount || p.finalAmount || 0).toFixed(2) + '<br/>' + esc(p.paymentMethod) + ' (' + esc(p.paymentStatus) + ')' + (p.couponApplied ? '<br/><span class="badge ok">' + esc(p.couponCode) + ' -' + esc(p.currency) + ' ' + Number(p.discountAmount || 0).toFixed(2) + '</span>' : '') + '</td>' +
-            '<td>' + (credsHtml || '—') + '</td>' +
+            '<td>' + (credsHtml || '—') + (p.creditsSource ? '<div style="font-size:11px;color:#5c5f62;margin-top:3px;">Source: ' + esc(p.creditsSource) + '</div>' : '') + '</td>' +
             '<td>' + redsHtml + '</td>' +
-            '<td><span class="badge ' + (p.status === 'active' ? 'ok' : (p.status === 'pending_payment' ? 'warn' : 'err')) + '">' + esc(p.status) + '</span><br/>' +
-              (p.status === 'active' ? '<div style="margin-top:6px;display:flex;gap:4px;"><button type="button" class="btn-danger" onclick="setPurchaseStatus(\\'' + esc(p.id) + '\\',\\'cancelled\\')">Cancel</button><button type="button" class="btn-danger" onclick="setPurchaseStatus(\\'' + esc(p.id) + '\\',\\'refunded\\')">Refund</button></div>' : '') +
-            '</td></tr>';
+            '<td><span class="badge ' + (p.status === 'active' ? 'ok' : (p.status === 'pending_payment' ? 'warn' : 'err')) + '">' + esc(p.status) + '</span>' +
+              (p.simplybookSyncStatus ? '<br/><span class="badge ' + (p.simplybookSyncStatus === 'synced' ? 'ok' : 'warn') + '" style="margin-top:4px;">SB: ' + esc(p.simplybookSyncStatus) + '</span>' : '') +
+              '<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">' +
+                '<button type="button" class="btn-sec" style="padding:3px 7px;font-size:11px;" onclick="sendPurchaseTestEvent(\\'' + esc(p.id) + '\\')">Send Test DataCX</button>' +
+                (p.status === 'active' ? '<button type="button" class="btn-danger" onclick="setPurchaseStatus(\\'' + esc(p.id) + '\\',\\'cancelled\\')">Cancel</button><button type="button" class="btn-danger" onclick="setPurchaseStatus(\\'' + esc(p.id) + '\\',\\'refunded\\')">Refund</button>' : '') +
+              '</div></td></tr>';
         }).join('');
       } catch (e) { tb.innerHTML = '<tr><td colspan="6">' + esc(e.message) + '</td></tr>'; }
     }
 
     window.copyVal = (v) => { navigator.clipboard.writeText(v).then(() => showAlert('ok', 'Copied to clipboard.')); };
+    window.sendPurchaseTestEvent = async (id) => {
+      try {
+        const res = await api('/api/admin/automation/purchases/' + encodeURIComponent(id) + '/test-datacx', { method: 'POST' });
+        showAlert(res.delivery?.success ? 'ok' : 'err', res.delivery?.success ? 'Live purchase test event sent to DataCX (is_test_event: true)!' : ('Test delivery failed: ' + (res.delivery?.error || 'Unknown')));
+      } catch (e) { showAlert('err', e.message); }
+    };
     window.setPurchaseStatus = async (id, status) => {
       if (!confirm('Mark this package as ' + status + ' and cancel all pending future scheduled events?')) return;
       try {
@@ -904,11 +921,13 @@ function renderAutomationPage(shop) {
 
     document.getElementById('datacxForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const mode = document.getElementById('datacxDeliveryMode').value;
       try {
         const res = await api('/api/admin/settings', {
           method: 'POST',
           body: JSON.stringify({
-            datacxEnabled: document.getElementById('datacxEnabled').checked,
+            datacxEnabled: mode === 'live',
+            datacxTestMode: mode === 'test',
             storefrontDomain: document.getElementById('storefrontDomain').value.trim(),
             datacxEndpoint: document.getElementById('datacxEndpoint').value.trim(),
             bookingPagePath: document.getElementById('bookingPagePath').value.trim(),
@@ -1186,24 +1205,71 @@ function createAdminPackagesRouter(rpcDeps) {
         }
     });
 
-    // Customer purchases, credits & booking URLs
+    // Customer purchases, live SimplyBook native credits & booking URLs
     router.get('/api/admin/automation/purchases', requireAdminApiAuth, async (req, res) => {
         try {
             const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
             const purchases = await listPackagePurchases(req.adminShop, { limit: 100 });
             const enriched = await Promise.all(purchases.map(async (p) => {
-                const [credits, redemptions] = await Promise.all([
-                    getServiceCredits(p.id),
+                const [sbState, localReds] = await Promise.all([
+                    fetchLiveSimplyBookPackageState(storeConfig, p).catch(() => null),
                     listPackageRedemptions(p.id)
                 ]);
+                const credits = sbState?.liveCredits || [];
+                const redemptions = Array.isArray(sbState?.liveAppointments) && sbState.liveAppointments.length
+                    ? sbState.liveAppointments
+                    : localReds;
                 return {
                     ...p,
+                    simplybookClientToken: undefined,
                     credits,
+                    creditsSource: sbState?.creditsSource || 'simplybook_snapshot',
                     redemptions,
                     bookingUrls: buildDynamicBookingUrls(storeConfig, p, credits)
                 };
             }));
             return res.json({ success: true, purchases: enriched });
+        } catch (error) {
+            return res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    // Safe on-demand Test Event from an actual customer purchase (tagged is_test_event: true)
+    router.post('/api/admin/automation/purchases/:purchaseId/test-datacx', requireAdminApiAuth, async (req, res) => {
+        try {
+            const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+            const purchase = await getPackagePurchase(req.params.purchaseId, req.adminShop);
+            if (!purchase) return res.status(404).json({ success: false, error: 'Package purchase not found.' });
+
+            const [sbState, localReds] = await Promise.all([
+                fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null),
+                listPackageRedemptions(purchase.id)
+            ]);
+            const credits = sbState?.liveCredits || [];
+            const redemptions = Array.isArray(sbState?.liveAppointments) && sbState.liveAppointments.length
+                ? sbState.liveAppointments
+                : localReds;
+
+            const payload = buildDatacxTrackPayload({
+                eventName: req.body?.eventName || 'package_purchased',
+                storeConfig,
+                purchase,
+                credits,
+                creditsSource: sbState?.creditsSource || 'simplybook_snapshot',
+                redemptions,
+                programDay: 0,
+                isTest: true
+            });
+
+            const delivery = await sendDatacxEvent({
+                storeConfig,
+                payload,
+                purchaseId: purchase.id,
+                isTest: true,
+                allowWhenDisabled: true
+            });
+
+            return res.json({ success: true, payload, delivery });
         } catch (error) {
             return res.status(500).json({ success: false, error: error.message });
         }

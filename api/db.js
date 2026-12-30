@@ -136,6 +136,7 @@ async function ensureSchema() {
                     datacx_endpoint TEXT,
                     datacx_auth_header_enc TEXT,
                     datacx_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                    datacx_test_mode BOOLEAN NOT NULL DEFAULT FALSE,
                     booking_page_path TEXT,
                     storefront_domain TEXT,
                     shopify_multipass_secret_enc TEXT,
@@ -149,6 +150,7 @@ async function ensureSchema() {
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS datacx_endpoint TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS datacx_auth_header_enc TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS datacx_enabled BOOLEAN NOT NULL DEFAULT FALSE;`);
+            await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS datacx_test_mode BOOLEAN NOT NULL DEFAULT FALSE;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS booking_page_path TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS storefront_domain TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS shopify_multipass_secret_enc TEXT;`);
@@ -198,7 +200,9 @@ async function ensureSchema() {
                     customer_phone TEXT,
                     shopify_customer_id TEXT,
                     simplybook_client_id TEXT,
+                    simplybook_invoice_id TEXT,
                     simplybook_instance_id TEXT,
+                    simplybook_client_token_enc TEXT,
                     simplybook_sync_status TEXT NOT NULL DEFAULT 'not_synced',
                     simplybook_sync_error TEXT,
                     purchase_date DATE,
@@ -228,6 +232,8 @@ async function ensureSchema() {
             await db.query(`CREATE INDEX IF NOT EXISTS idx_package_purchases_shop_email ON package_purchases (shop, LOWER(customer_email));`);
             await db.query(`CREATE INDEX IF NOT EXISTS idx_package_purchases_shop_status ON package_purchases (shop, status);`);
             await db.query(`ALTER TABLE package_purchases ADD COLUMN IF NOT EXISTS shopify_customer_id TEXT;`);
+            await db.query(`ALTER TABLE package_purchases ADD COLUMN IF NOT EXISTS simplybook_invoice_id TEXT;`);
+            await db.query(`ALTER TABLE package_purchases ADD COLUMN IF NOT EXISTS simplybook_client_token_enc TEXT;`);
             await db.query(`
                 CREATE TABLE IF NOT EXISTS package_service_credits (
                     id TEXT PRIMARY KEY,
@@ -502,6 +508,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
             datacxEndpoint: 'https://cdp.d8a.cx/v1/track',
             datacxAuthHeader: '',
             datacxEnabled: false,
+            datacxTestMode: false,
             bookingPagePath: '/pages/booking-appointment',
             storefrontDomain: '',
             shopifyMultipassSecret: '',
@@ -530,6 +537,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
         datacxEndpoint: row.datacx_endpoint || fallback?.datacxEndpoint || 'https://cdp.d8a.cx/v1/track',
         datacxAuthHeader: decryptSecret(row.datacx_auth_header_enc) || fallback?.datacxAuthHeader || '',
         datacxEnabled: Boolean(row.datacx_enabled),
+        datacxTestMode: Boolean(row.datacx_test_mode),
         bookingPagePath: row.booking_page_path || fallback?.bookingPagePath || '/pages/booking-appointment',
         storefrontDomain: row.storefront_domain || fallback?.storefrontDomain || '',
         shopifyMultipassSecret: decryptSecret(row.shopify_multipass_secret_enc) || fallback?.shopifyMultipassSecret || '',
@@ -602,6 +610,7 @@ function toPublicSettings(settings) {
         hasDatacxAuthHeader: Boolean(settings.datacxAuthHeader),
         datacxAuthHeaderMasked: maskSecret(settings.datacxAuthHeader),
         datacxEnabled: Boolean(settings.datacxEnabled),
+        datacxTestMode: Boolean(settings.datacxTestMode),
         bookingPagePath: settings.bookingPagePath,
         storefrontDomain: settings.storefrontDomain || '',
         hasShopifyMultipassSecret: Boolean(settings.shopifyMultipassSecret),
@@ -695,6 +704,9 @@ async function upsertStoreSettings(shop, input = {}) {
     const datacxEnabled = input.datacxEnabled !== undefined
         ? Boolean(input.datacxEnabled)
         : Boolean(existing.datacx_enabled);
+    const datacxTestMode = input.datacxTestMode !== undefined
+        ? Boolean(input.datacxTestMode)
+        : Boolean(existing.datacx_test_mode);
     const bookingPagePath = typeof input.bookingPagePath === 'string'
         ? (input.bookingPagePath.trim() || '/pages/booking-appointment')
         : (existing.booking_page_path || '/pages/booking-appointment');
@@ -764,6 +776,7 @@ async function upsertStoreSettings(shop, input = {}) {
             datacx_endpoint: datacxEndpoint,
             datacx_auth_header_enc: datacxAuthHeaderEnc,
             datacx_enabled: datacxEnabled,
+            datacx_test_mode: datacxTestMode,
             booking_page_path: bookingPagePath,
             storefront_domain: storefrontDomain,
             shopify_multipass_secret_enc: shopifyMultipassSecretEnc,
@@ -796,11 +809,12 @@ async function upsertStoreSettings(shop, input = {}) {
             datacx_endpoint,
             datacx_auth_header_enc,
             datacx_enabled,
+            datacx_test_mode,
             booking_page_path,
             storefront_domain,
             shopify_multipass_secret_enc,
             updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NOW())
         ON CONFLICT (shop) DO UPDATE SET
             booking_success_url = EXCLUDED.booking_success_url,
             booking_cancel_url = EXCLUDED.booking_cancel_url,
@@ -820,6 +834,7 @@ async function upsertStoreSettings(shop, input = {}) {
             datacx_endpoint = EXCLUDED.datacx_endpoint,
             datacx_auth_header_enc = EXCLUDED.datacx_auth_header_enc,
             datacx_enabled = EXCLUDED.datacx_enabled,
+            datacx_test_mode = EXCLUDED.datacx_test_mode,
             booking_page_path = EXCLUDED.booking_page_path,
             storefront_domain = EXCLUDED.storefront_domain,
             shopify_multipass_secret_enc = EXCLUDED.shopify_multipass_secret_enc,
@@ -845,6 +860,7 @@ async function upsertStoreSettings(shop, input = {}) {
             datacxEndpoint,
             datacxAuthHeaderEnc,
             datacxEnabled,
+            datacxTestMode,
             bookingPagePath,
             storefrontDomain,
             shopifyMultipassSecretEnc

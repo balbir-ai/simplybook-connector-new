@@ -168,6 +168,7 @@ function buildContextValues({
     storeConfig,
     purchase,
     credits = [],
+    creditsSource = 'simplybook_native',
     redemption = null,
     redemptions = [],
     rule = null,
@@ -262,7 +263,8 @@ function buildContextValues({
 
         // Package
         package_id: String(purchase.packageId || ''),
-        package_instance_id: purchase.simplybookInstanceId || purchase.id,
+        package_instance_id: purchase.simplybookInstanceId || '',
+        simplybook_invoice_id: purchase.simplybookInvoiceId || '',
         package_purchase_id: purchase.id,
         package_name: purchase.packageName || '',
         package_duration: durationLabel,
@@ -273,7 +275,7 @@ function buildContextValues({
         expiry_date: purchase.expiryDate || '',
         remaining_validity_days: remainingValidityDays,
 
-        // Services & Credits
+        // Services & Credits (Native SimplyBook Source of Truth)
         included_services: includedServices,
         service_ids: serviceIds,
         service_names: serviceNames,
@@ -283,6 +285,7 @@ function buildContextValues({
         total_credits: totalCredits,
         used_credits: usedCredits,
         remaining_credits: remainingCredits,
+        credits_source: creditsSource || 'simplybook_native',
         service_booking_urls: includeUrls ? urls.byServiceId : {},
         booking_url: includeUrls ? primaryBookingUrl : '',
         initial_consultation_booking_url: includeUrls ? (initialCredit?.booking_url || '') : '',
@@ -358,6 +361,7 @@ function buildDatacxTrackPayload({
     storeConfig,
     purchase,
     credits = [],
+    creditsSource = 'simplybook_native',
     redemption = null,
     redemptions = [],
     rule = null,
@@ -371,6 +375,7 @@ function buildDatacxTrackPayload({
         storeConfig,
         purchase,
         credits,
+        creditsSource,
         redemption,
         redemptions,
         rule,
@@ -540,22 +545,34 @@ async function sendDatacxEvent({
     const shop = storeConfig?.shop || 'default';
     const endpoint = (storeConfig?.datacxEndpoint || DEFAULT_DATACX_ENDPOINT).trim();
     const authHeader = normalizeAuthHeader(storeConfig?.datacxAuthHeader);
+    const liveEnabled = Boolean(storeConfig?.datacxEnabled);
+    const safeTestMode = !liveEnabled && Boolean(storeConfig?.datacxTestMode);
+    const effectiveIsTest = Boolean(isTest || safeTestMode);
 
-    if (!allowWhenDisabled && !storeConfig?.datacxEnabled) {
+    const outgoingPayload = {
+        ...payload,
+        properties: {
+            ...(payload.properties || {}),
+            environment: effectiveIsTest ? 'test' : 'production',
+            ...(effectiveIsTest ? { is_test_event: true } : {})
+        }
+    };
+
+    if (!allowWhenDisabled && !liveEnabled && !safeTestMode) {
         const log = await insertDatacxLog({
             shop,
             scheduledEventId,
             purchaseId,
             ruleId,
-            eventName: payload.event,
+            eventName: outgoingPayload.event,
             endpoint,
-            messageId: payload.messageId,
-            isTest,
-            requestPayload: payload,
+            messageId: outgoingPayload.messageId,
+            isTest: effectiveIsTest,
+            requestPayload: outgoingPayload,
             httpStatus: 0,
             responseBody: '',
             success: false,
-            errorMessage: 'DataCX integration is disabled for this store in App Settings.'
+            errorMessage: 'DataCX delivery is disabled (Production OFF & Safe Test Mode OFF in App Settings).'
         });
         return { success: false, skippedDisabled: true, error: log.errorMessage, log };
     }
@@ -566,11 +583,11 @@ async function sendDatacxEvent({
             scheduledEventId,
             purchaseId,
             ruleId,
-            eventName: payload.event,
+            eventName: outgoingPayload.event,
             endpoint,
-            messageId: payload.messageId,
-            isTest,
-            requestPayload: payload,
+            messageId: outgoingPayload.messageId,
+            isTest: effectiveIsTest,
+            requestPayload: outgoingPayload,
             httpStatus: 0,
             responseBody: '',
             success: false,
@@ -580,13 +597,13 @@ async function sendDatacxEvent({
     }
 
     try {
-        const response = await axios.post(endpoint, payload, {
+        const response = await axios.post(endpoint, outgoingPayload, {
             headers: {
                 accept: 'application/json',
                 'content-type': 'application/json;charset=UTF-8',
-                anonymousid: payload.anonymousId,
+                anonymousid: outgoingPayload.anonymousId,
                 authorization: authHeader,
-                sentat: payload.sentAt
+                sentat: outgoingPayload.sentAt
             },
             timeout: 12000,
             validateStatus: () => true
@@ -602,35 +619,35 @@ async function sendDatacxEvent({
             scheduledEventId,
             purchaseId,
             ruleId,
-            eventName: payload.event,
+            eventName: outgoingPayload.event,
             endpoint,
-            messageId: payload.messageId,
-            isTest,
-            requestPayload: payload,
+            messageId: outgoingPayload.messageId,
+            isTest: effectiveIsTest,
+            requestPayload: outgoingPayload,
             httpStatus: response.status,
             responseBody: bodyText,
             success: ok,
             errorMessage: ok ? null : `DataCX returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`
         });
 
-        return { success: ok, httpStatus: response.status, responseBody: bodyText, error: log.errorMessage, log };
+        return { success: ok, isTest: effectiveIsTest, httpStatus: response.status, responseBody: bodyText, error: log.errorMessage, log };
     } catch (err) {
         const log = await insertDatacxLog({
             shop,
             scheduledEventId,
             purchaseId,
             ruleId,
-            eventName: payload.event,
+            eventName: outgoingPayload.event,
             endpoint,
-            messageId: payload.messageId,
-            isTest,
-            requestPayload: payload,
+            messageId: outgoingPayload.messageId,
+            isTest: effectiveIsTest,
+            requestPayload: outgoingPayload,
             httpStatus: err.response?.status || 0,
             responseBody: err.response?.data ? JSON.stringify(err.response.data) : '',
             success: false,
             errorMessage: err.message
         });
-        return { success: false, error: err.message, log };
+        return { success: false, isTest: effectiveIsTest, error: err.message, log };
     }
 }
 
