@@ -902,9 +902,18 @@ function createPackagesRouter(rpcDeps) {
                     bookingId: bookingId || invoiceId,
                     provider: 'free'
                 });
+                if (claimed && bookingId) {
+                    await claimPaymentConfirmation(`${shop || 'default'}:consult_bk:${bookingId}`, {
+                        shop: shop || 'default',
+                        bookingId: String(bookingId),
+                        provider: 'free'
+                    }).catch(() => {});
+                }
                 if (claimed && storeConfig?.shop) {
+                    const companyDetails = await fetchCompanyDetails(storeConfig).catch(() => ({ timezone: 'UTC' }));
                     emitConsultationLifecycleEvent(storeConfig, {
                         shop: storeConfig.shop,
+                        invoiceId: inv.id,
                         bookingId: bookingId || invoiceId,
                         bookingCode,
                         serviceId: metaServiceId,
@@ -916,11 +925,13 @@ function createPackagesRouter(rpcDeps) {
                         time: metaTime || null,
                         appointmentDate: metaDate || null,
                         appointmentTime: metaTime || null,
+                        timezone: companyDetails.timezone || 'UTC',
                         status: 'confirmed',
                         customerName: clientSession.name || '',
                         customerEmail: clientSession.email || '',
                         customerPhone: clientSession.phone || '',
                         clientId: clientSession.clientId || inv.clientId || '',
+                        shopifyCustomerId: clientSession.shopifyCustomerId || req.shopifyProxy?.loggedInCustomerId || '',
                         originalPrice: inv.originalPrice,
                         taxAmount: inv.taxAmount,
                         discountAmount: inv.discountAmount,
@@ -929,6 +940,8 @@ function createPackagesRouter(rpcDeps) {
                         couponApplied: Boolean(inv.appliedPromo),
                         couponCode: inv.appliedPromo?.code || '',
                         couponTitle: inv.appliedPromo?.title || '',
+                        discountType: inv.appliedPromo?.discountType || '',
+                        discountValue: inv.appliedPromo?.discountValue ?? 0,
                         currency: inv.currency,
                         paymentMethod: 'free',
                         paymentStatus: 'paid',
@@ -990,6 +1003,7 @@ function createPackagesRouter(rpcDeps) {
                     date: metaDate,
                     time: metaTime,
                     clientId: clientSession.clientId || inv.clientId || '',
+                    shopifyCustomerId: clientSession.shopifyCustomerId || req.shopifyProxy?.loggedInCustomerId || '',
                     clientName: clientSession.name || '',
                     clientEmail: clientSession.email || '',
                     clientPhone: clientSession.phone || '',
@@ -1403,9 +1417,14 @@ function createPackagesRouter(rpcDeps) {
 
                 const redirectUrl = storeConfig.bookingSuccessUrl
                     ? appendQueryParam(
-                        appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true),
-                        'purchase_id',
-                        purchase.id,
+                        appendQueryParam(
+                            appendQueryParam(storeConfig.bookingSuccessUrl, 'type', 'package', true),
+                            'purchase_id',
+                            purchase.id,
+                            true
+                        ),
+                        'payment_status',
+                        'paid',
                         true
                     )
                     : null;
@@ -2322,6 +2341,17 @@ function createPackagesRouter(rpcDeps) {
             };
             const triggerRef = triggerMap[notificationType] || null;
             if (triggerRef && sbDetails) {
+                if (triggerRef === 'booking_confirmed') {
+                    const whClaimed = await claimPaymentConfirmation(`${shop}:consult_bk:${bookingId}`, {
+                        shop,
+                        bookingId: String(bookingId),
+                        provider: 'simplybook_webhook'
+                    });
+                    if (!whClaimed) {
+                        return res.json({ received: true, handled: 'consultation_booking_confirmed_duplicate_skipped', bookingId });
+                    }
+                }
+                const companyDetails = await fetchCompanyDetails(storeConfig).catch(() => ({ timezone: 'UTC' }));
                 const bookingInfo = {
                     shop,
                     bookingId,
@@ -2331,9 +2361,14 @@ function createPackagesRouter(rpcDeps) {
                     serviceDuration: sbDetails.duration ? Number(sbDetails.duration) : null,
                     providerId: sbDetails.unit_id ? String(sbDetails.unit_id) : '',
                     providerName: sbDetails.unit_name || sbDetails.unit || '',
+                    date: parsedDate,
+                    time: parsedTime,
                     appointmentDate: parsedDate,
                     appointmentTime: parsedTime,
-                    status: notificationType === 'cancel' ? 'cancelled' : (notificationType === 'change' ? 'rescheduled' : 'confirmed'),
+                    timezone: companyDetails.timezone || 'UTC',
+                    status: notificationType === 'cancel' || notificationType === 'cancelled'
+                        ? 'cancelled'
+                        : (notificationType === 'change' || notificationType === 'reschedule' ? 'rescheduled' : 'confirmed'),
                     customerName: sbDetails.client_name || sbDetails.client || '',
                     customerEmail: sbDetails.client_email || '',
                     customerPhone: sbDetails.client_phone || '',
@@ -2508,7 +2543,15 @@ function createPackagesRouter(rpcDeps) {
                     bookingId: String(bookingId),
                     provider: inv?.paymentProcessor || decoded.provider || 'simplybook_native'
                 });
+                if (claimed && bookingId) {
+                    await claimPaymentConfirmation(`${shop || 'default'}:consult_bk:${bookingId}`, {
+                        shop: shop || 'default',
+                        bookingId: String(bookingId),
+                        provider: inv?.paymentProcessor || decoded.provider || 'simplybook_native'
+                    }).catch(() => {});
+                }
                 if (claimed && storeConfig?.shop) {
+                    const companyDetails = await fetchCompanyDetails(storeConfig).catch(() => ({ timezone: 'UTC' }));
                     const firstBk = inv?.lines?.[0]?.bookings?.[0] || {};
                     const startDt = String(firstBk.start_datetime || '').trim();
                     const [bkDate, bkTime] = startDt.includes(' ')
@@ -2517,6 +2560,7 @@ function createPackagesRouter(rpcDeps) {
 
                     await emitConsultationLifecycleEvent(storeConfig, {
                         shop: storeConfig.shop,
+                        invoiceId: decoded.invoiceId,
                         bookingId: String(bookingId),
                         bookingCode: String(bookingCode),
                         serviceId: decoded.serviceId || (firstBk.service_id ? String(firstBk.service_id) : ''),
@@ -2528,11 +2572,13 @@ function createPackagesRouter(rpcDeps) {
                         time: bkTime,
                         appointmentDate: bkDate,
                         appointmentTime: bkTime,
+                        timezone: companyDetails.timezone || 'UTC',
                         status: 'confirmed',
                         customerName: decoded.clientName || '',
                         customerEmail: decoded.clientEmail || '',
                         customerPhone: decoded.clientPhone || '',
                         clientId: decoded.clientId || inv?.clientId || '',
+                        shopifyCustomerId: decoded.shopifyCustomerId || '',
                         originalPrice: inv?.originalPrice ?? 0,
                         taxAmount: inv?.taxAmount ?? 0,
                         discountAmount: inv?.discountAmount ?? 0,
@@ -2541,6 +2587,8 @@ function createPackagesRouter(rpcDeps) {
                         couponApplied: Boolean(inv?.appliedPromo),
                         couponCode: inv?.appliedPromo?.code || '',
                         couponTitle: inv?.appliedPromo?.title || '',
+                        discountType: inv?.appliedPromo?.discountType || '',
+                        discountValue: inv?.appliedPromo?.discountValue ?? 0,
                         currency: inv?.currency || storeConfig.currency || 'USD',
                         paymentMethod: inv?.paymentProcessor || decoded.provider || 'simplybook_native',
                         paymentStatus: 'paid',

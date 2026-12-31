@@ -215,31 +215,48 @@ function buildPackageScheduleSnapshot(storeConfig, purchase, rules = [], credits
 
     for (const rule of rules) {
         if (!ruleMatchesPackage(rule, purchase.packageId)) continue;
+        const ruleTargetUrl = rule.includeBookingUrls === false
+            ? ''
+            : ((rule.serviceId && urls.byServiceId[String(rule.serviceId)]) || urls.primaryUrl || '');
+        const normalizedCustomProps = Array.isArray(rule.propertyMappings) ? rule.propertyMappings : [];
+
         configuredRules.push({
             rule_id: rule.id,
             name: rule.name,
             event_name: rule.eventName,
+            rule_scope: rule.ruleScope || 'package',
+            enabled: rule.enabled !== false,
+            package_id: rule.packageId ? String(rule.packageId) : null,
+            service_id: rule.serviceId ? String(rule.serviceId) : null,
             trigger_reference: rule.triggerReference || 'package_start_date',
             configured_days: Array.isArray(rule.dayOffsets) ? rule.dayOffsets : [],
-            service_id: rule.serviceId ? String(rule.serviceId) : null,
+            range_end_day: rule.rangeEndDay ?? null,
+            range_mode: rule.rangeMode || 'start_day',
+            send_hour: rule.sendHour ?? 9,
             responsible_team: rule.responsibleTeam || '',
-            custom_properties: Array.isArray(rule.propertyMappings) ? rule.propertyMappings : []
+            description: rule.description || '',
+            include_booking_urls: rule.includeBookingUrls !== false,
+            target_booking_url: ruleTargetUrl || null,
+            custom_properties: normalizedCustomProps
         });
 
         if (['purchase_date', 'package_start_date', 'package_activated'].includes(rule.triggerReference)) {
             const entries = computeRuleScheduleEntries(rule, purchase);
             for (const entry of entries) {
-                const targetUrl = (rule.serviceId && urls.byServiceId[String(rule.serviceId)]) || urls.primaryUrl || '';
                 programSchedule.push({
                     day: entry.programDay,
+                    range_end_day: rule.rangeEndDay ?? null,
+                    range_mode: rule.rangeMode || 'start_day',
                     scheduled_date: entry.scheduledDate,
+                    send_hour: rule.sendHour ?? 9,
                     event_name: rule.eventName,
                     rule_name: rule.name,
                     trigger_reference: rule.triggerReference,
                     service_id: rule.serviceId ? String(rule.serviceId) : null,
-                    booking_url: rule.includeBookingUrls === false ? '' : targetUrl,
+                    booking_url: ruleTargetUrl,
                     responsible_team: rule.responsibleTeam || '',
-                    after_expiry: Boolean(entry.afterExpiry)
+                    after_expiry: Boolean(entry.afterExpiry),
+                    custom_properties: normalizedCustomProps
                 });
             }
         }
@@ -347,8 +364,9 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
 } = {}) {
     if (!storeConfig || !purchase) return { dispatched: 0, sent: 0 };
     const shop = storeConfig.shop || purchase.shop;
-    const allPkgRules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
-    const matchingRules = allPkgRules.filter((rule) => {
+    const allPkgRulesIncludingDisabled = await listAutomationRules(shop, { enabledOnly: false, ruleScope: 'package' });
+    const allPkgRules = allPkgRulesIncludingDisabled.filter((r) => r.enabled);
+    const matchingAll = allPkgRulesIncludingDisabled.filter((rule) => {
         if (!ruleMatchesPackage(rule, purchase.packageId)) return false;
         if (rule.triggerReference !== triggerReference) return false;
         if (rule.serviceId && redemption?.serviceId && String(rule.serviceId) !== String(redemption.serviceId)) {
@@ -356,17 +374,21 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
         }
         return true;
     });
+    const matchingRules = matchingAll.filter((rule) => rule.enabled);
 
     const defaultLifecycleEventNames = {
         appointment_booked: 'package_booking_confirmed',
         booking_rescheduled: 'package_booking_rescheduled',
         booking_cancelled: 'package_booking_cancelled',
-        booking_completed: 'package_booking_completed'
+        booking_completed: 'package_booking_completed',
+        package_credits_updated: 'package_credits_updated'
     };
+    const defaultName = fallbackEventName || defaultLifecycleEventNames[triggerReference] || null;
+    // Respect explicitly disabled rules; fall back to standard event name only when no rule exists for this trigger
     const targets = matchingRules.length > 0
         ? matchingRules
-        : (fallbackEventName || defaultLifecycleEventNames[triggerReference]
-            ? [{ id: null, eventName: fallbackEventName || defaultLifecycleEventNames[triggerReference], triggerReference, dayOffsets: [], responsibleTeam: 'SimplyBook / Brevo', includeBookingUrls: true, propertyMappings: [] }]
+        : (matchingAll.length === 0 && defaultName
+            ? [{ id: null, eventName: defaultName, triggerReference, dayOffsets: [], responsibleTeam: 'SimplyBook / Brevo', includeBookingUrls: true, propertyMappings: [] }]
             : []);
 
     if (targets.length === 0) {
@@ -519,18 +541,34 @@ async function emitConsultationLifecycleEvent(storeConfig, booking, triggerRefer
     const shop = storeConfig.shop || booking.shop;
     if (!shop) return { matched: 0, sent: 0 };
 
-    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'consultation' });
-    const matchingRules = rules.filter((rule) =>
+    const allConsultRules = await listAutomationRules(shop, { enabledOnly: false, ruleScope: 'consultation' });
+    const matchingAll = allConsultRules.filter((rule) =>
         ruleMatchesConsultation(rule, booking.serviceId) &&
         rule.triggerReference === triggerReference
     );
+    const matchingEnabled = matchingAll.filter((rule) => rule.enabled);
 
-    if (matchingRules.length === 0) {
+    const defaultConsultationEventNames = {
+        booking_confirmed: 'consultation_booked',
+        booking_rescheduled: 'consultation_rescheduled',
+        booking_cancelled: 'consultation_cancelled',
+        booking_completed: 'consultation_completed'
+    };
+
+    // Dispatch configured enabled rules; if no rule exists for this trigger yet, use standard default event name
+    // so standalone consultation events are never silently dropped (while still honoring explicitly disabled rules).
+    const targets = matchingEnabled.length > 0
+        ? matchingEnabled
+        : (matchingAll.length === 0 && defaultConsultationEventNames[triggerReference]
+            ? [{ id: null, eventName: defaultConsultationEventNames[triggerReference], triggerReference, responsibleTeam: 'Vaidya Team', propertyMappings: [] }]
+            : []);
+
+    if (targets.length === 0) {
         return { matched: 0, sent: 0 };
     }
 
     let sent = 0;
-    for (const rule of matchingRules) {
+    for (const rule of targets) {
         const payload = buildConsultationDatacxPayload({
             eventName: rule.eventName,
             storeConfig,
@@ -540,12 +578,12 @@ async function emitConsultationLifecycleEvent(storeConfig, booking, triggerRefer
         const res = await sendDatacxEvent({
             storeConfig,
             payload,
-            ruleId: rule.id
+            ruleId: rule.id || null
         });
         if (res.success) sent += 1;
     }
 
-    return { matched: matchingRules.length, sent };
+    return { matched: targets.length, sent };
 }
 
 /**
@@ -836,9 +874,11 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
     }));
 
     const allRules = await listAutomationRules(shop, { enabledOnly: false, ruleScope: 'package' });
+    const enabledMatchingRules = allRules.filter((r) => r.enabled && (!r.packageId || String(r.packageId) === String(samplePurchase.packageId)));
     const targetRules = ruleId
         ? allRules.filter((r) => r.id === ruleId)
-        : allRules.filter((r) => r.enabled && (!r.packageId || String(r.packageId) === String(samplePurchase.packageId)));
+        : enabledMatchingRules;
+    const { configuredRules, programSchedule } = buildPackageScheduleSnapshot(storeConfig, samplePurchase, enabledMatchingRules, sampleCredits);
 
     const timeline = [];
     for (const rule of targetRules) {
@@ -856,6 +896,8 @@ async function previewAutomationTimeline(storeConfig, { packageObj, startDate, t
                 rule,
                 programDay: entry.programDay,
                 scheduledDate: entry.scheduledDate,
+                configuredRules,
+                programSchedule,
                 isTest: true
             });
             timeline.push({
@@ -1163,6 +1205,7 @@ module.exports = {
     localDateHourToUtcIso,
     expandRuleDayOffsets,
     computeRuleScheduleEntries,
+    buildPackageScheduleSnapshot,
     scheduleEventsForPackagePurchase,
     scheduleEventsForAppointment,
     emitPackageLifecycleEvent,

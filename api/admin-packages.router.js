@@ -407,6 +407,20 @@ function renderAutomationPage(shop) {
             </div>
             <div class="hint" style="margin-bottom:6px;">Quick toggle common program days:</div>
             <div class="quick-days" id="quickDaysRow"></div>
+            <div class="grid" style="margin-top:10px;">
+              <div class="field" style="margin:0;">
+                <label for="ruleRangeEndDay">Day Range End (Optional, e.g. 1 for Day 0&ndash;1)</label>
+                <input id="ruleRangeEndDay" type="number" min="0" max="3650" placeholder="Leave blank for exact day(s)" />
+              </div>
+              <div class="field" style="margin:0;">
+                <label for="ruleRangeMode">Day Range Behavior (for Brevo)</label>
+                <select id="ruleRangeMode">
+                  <option value="start_day">Start Day of Range</option>
+                  <option value="every_day">Every Day in Range</option>
+                  <option value="end_day">End Day of Range</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="grid">
@@ -623,6 +637,8 @@ function renderAutomationPage(shop) {
       document.getElementById('rulePackageId').value = rule?.packageId || '';
       document.getElementById('ruleServiceId').value = rule?.serviceId || '';
       document.getElementById('ruleSendHour').value = rule?.sendHour ?? 9;
+      document.getElementById('ruleRangeEndDay').value = (rule?.rangeEndDay !== null && rule?.rangeEndDay !== undefined) ? rule.rangeEndDay : '';
+      document.getElementById('ruleRangeMode').value = rule?.rangeMode || 'start_day';
       document.getElementById('ruleTeam').value = rule?.responsibleTeam || '';
       document.getElementById('ruleDesc').value = rule?.description || '';
       document.getElementById('ruleEnabled').checked = rule ? rule.enabled : true;
@@ -675,10 +691,13 @@ function renderAutomationPage(shop) {
 
       tb.innerHTML = list.map((r) => {
         const tMeta = trigLabelMap[r.triggerReference] || { label: r.triggerReference, supportsDays: false };
+        const hasRange = r.rangeEndDay !== null && r.rangeEndDay !== undefined && r.dayOffsets && r.dayOffsets.length === 1 && Number(r.rangeEndDay) > Number(r.dayOffsets[0]);
         const daysHtml = tMeta.supportsDays
-          ? (r.dayOffsets && r.dayOffsets.length
-              ? r.dayOffsets.map((d) => '<span class="day-pill-sm">Day ' + d + '</span>').join('')
-              : '<span class="day-pill-sm">Day 0</span>')
+          ? (hasRange
+              ? '<span class="day-pill-sm">Day ' + r.dayOffsets[0] + '&ndash;' + r.rangeEndDay + '</span>'
+              : (r.dayOffsets && r.dayOffsets.length
+                  ? r.dayOffsets.map((d) => '<span class="day-pill-sm">Day ' + d + '</span>').join('')
+                  : '<span class="day-pill-sm">Day 0</span>'))
           : '<span style="color:#5c5f62;font-size:11.5px;">Immediate event</span>';
 
         const targetCell = activeScope === 'package'
@@ -880,8 +899,8 @@ function renderAutomationPage(shop) {
         serviceId: document.getElementById('ruleServiceId').value || null,
         triggerReference: document.getElementById('ruleTriggerRef').value,
         dayOffsets: selectedDays.length ? selectedDays : [0],
-        rangeEndDay: null,
-        rangeMode: 'start_day',
+        rangeEndDay: document.getElementById('ruleRangeEndDay').value !== '' ? parseInt(document.getElementById('ruleRangeEndDay').value, 10) : null,
+        rangeMode: document.getElementById('ruleRangeMode').value || 'start_day',
         sendHour: parseInt(document.getElementById('ruleSendHour').value, 10) || 9,
         responsibleTeam: document.getElementById('ruleTeam').value.trim(),
         description: document.getElementById('ruleDesc').value.trim(),

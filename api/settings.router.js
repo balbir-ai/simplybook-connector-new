@@ -12,7 +12,7 @@ const {
     authenticateAdminEntry,
     requireAdminApiAuth
 } = require('./shopify');
-const { getPaymentProvidersStatus } = require('./payments');
+const { getPaymentProvidersStatus, detectPayPalMode } = require('./payments');
 const { probeSimplyBookAdminCapabilities } = require('./simplybook-packages.service');
 const { probeSimplyBookPublicV2Auth } = require('./client-auth.service');
 
@@ -133,9 +133,10 @@ function renderSettingsPage(shop) {
 
     <div class="status-row" id="statusBadges">
       <span class="badge" id="badgeSimplybook">SimplyBook: Loading...</span>
-      <span class="badge" id="badgeSimplybookAdmin">Admin REST v2: Loading...</span>
-      <span class="badge" id="badgeStripe">Stripe: Loading...</span>
-      <span class="badge" id="badgePayPal">PayPal: Loading...</span>
+      <span class="badge" id="badgeSimplybookAdmin">Smart Widget (Public v2): Loading...</span>
+      <span class="badge" id="badgePaymentSource">Payments: Loading...</span>
+      <span class="badge" id="badgeStripe">Fallback Stripe: Loading...</span>
+      <span class="badge" id="badgePayPal">Fallback PayPal: Loading...</span>
     </div>
 
     <form id="settingsForm">
@@ -243,9 +244,21 @@ function renderSettingsPage(shop) {
         </div>
       </div>
 
+      <div class="card" style="background:#f8fbf9;border-color:#b7dccb;">
+        <h2>Active Payment Integration (SimplyBook Native)</h2>
+        <p class="desc" id="paymentSourceSummary" style="margin-bottom:10px;">When your <strong>Smart Widget API Key (Public REST API v2)</strong> is configured above, both <strong>consultations and packages</strong> automatically use the Stripe and PayPal accounts configured inside <strong>SimplyBook &rarr; Accept Payments</strong>. Switching between Test and Live happens directly inside SimplyBook Accept Payments with zero code changes.</p>
+        <div style="font-size:12.5px;color:#2c3e35;line-height:1.55;">
+          <strong>How to safely test without real payments:</strong>
+          <ul style="margin:6px 0 0 18px;padding:0;">
+            <li><strong>100% Discount Coupon (Recommended):</strong> Apply a 100%-off coupon in SimplyBook (e.g. a follow-up consultation coupon or temporary single-use package test coupon) to verify the full <code>$0.00</code> native confirmation, package activation, dynamic booking links, DataCX events, and Booking Success URL redirect without charging a card.</li>
+            <li><strong>SimplyBook Test / Sandbox Window:</strong> Temporarily configure Stripe Test or PayPal Sandbox keys inside <em>SimplyBook &rarr; Accept Payments</em> during a controlled testing window, then switch back to Live keys inside SimplyBook.</li>
+          </ul>
+        </div>
+      </div>
+
       <div class="card">
-        <h2>Stripe Payments (Per-Store)</h2>
-        <p class="desc">Configure this store's Stripe keys and register the store-specific webhook URL below in Stripe Dashboard (events: <code>checkout.session.completed</code>, <code>checkout.session.expired</code>, <code>checkout.session.async_payment_succeeded</code>, <code>checkout.session.async_payment_failed</code>).</p>
+        <h2>Fallback Stripe Payments (Optional — Legacy / Non-Native Fallback Only)</h2>
+        <p class="desc">Only used if SimplyBook Native Accept Payments is unavailable for a store. Stripe Test vs Live mode is detected automatically from the key prefix (<code>sk_test_</code> vs <code>sk_live_</code>). Register the webhook URL below in Stripe Dashboard if using fallback mode (events: <code>checkout.session.completed</code>, <code>checkout.session.expired</code>, <code>checkout.session.async_payment_succeeded</code>, <code>checkout.session.async_payment_failed</code>).</p>
         <div class="grid">
           <div class="field">
             <label for="stripeSecretKey">Stripe Secret Key</label>
@@ -274,15 +287,13 @@ function renderSettingsPage(shop) {
       </div>
 
       <div class="card">
-        <h2>PayPal Payments (Per-Store)</h2>
-        <p class="desc">Configure this store's PayPal REST app credentials and register the store-specific webhook URL below in PayPal Developer Dashboard (events: <code>PAYMENT.CAPTURE.COMPLETED</code>, <code>PAYMENT.CAPTURE.DENIED</code>).</p>
+        <h2>Fallback PayPal Payments (Optional — Legacy / Non-Native Fallback Only)</h2>
+        <p class="desc">Only used if SimplyBook Native Accept Payments is unavailable for a store. PayPal environment (Sandbox vs Live) is <strong>auto-detected automatically from your credentials when you save</strong> — no manual mode switch needed. Register the webhook URL below in PayPal Developer Dashboard if using fallback mode (events: <code>PAYMENT.CAPTURE.COMPLETED</code>, <code>PAYMENT.CAPTURE.DENIED</code>).</p>
         <div class="grid">
           <div class="field">
-            <label for="paypalMode">PayPal Mode</label>
-            <select id="paypalMode" name="paypalMode">
-              <option value="sandbox">Sandbox (Test)</option>
-              <option value="live">Live (Production)</option>
-            </select>
+            <label>Detected PayPal Environment (Auto)</label>
+            <div class="copy-box" style="background:#f8f9fa;"><code id="paypalDetectedMode">Not configured</code></div>
+            <div class="meta"><span>Automatically verified against PayPal Sandbox &amp; Live OAuth when credentials are saved.</span></div>
           </div>
           <div class="field">
             <label for="paypalWebhookId">PayPal Webhook ID</label>
@@ -356,7 +367,7 @@ function renderSettingsPage(shop) {
       }
     }
 
-    function applySettings(s) {
+    function applySettings(s, paymentArchitecture) {
       document.getElementById('storefrontDomain').value = s.storefrontDomain || '';
       document.getElementById('bookingSuccessUrl').value = s.bookingSuccessUrl || '';
       document.getElementById('bookingCancelUrl').value = s.bookingCancelUrl || '';
@@ -366,7 +377,6 @@ function renderSettingsPage(shop) {
       document.getElementById('simplybookCountryFieldHash').value = s.simplybookCountryFieldHash || '';
       document.getElementById('paypalClientId').value = s.paypalClientId || '';
       document.getElementById('paypalWebhookId').value = s.paypalWebhookId || '';
-      document.getElementById('paypalMode').value = s.paypalMode === 'live' ? 'live' : 'sandbox';
 
       setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
       setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
@@ -382,23 +392,49 @@ function renderSettingsPage(shop) {
       bSb.textContent = sbOk ? 'SimplyBook: Configured' : 'SimplyBook: Incomplete';
       bSb.className = 'badge' + (sbOk ? ' ok' : '');
 
-      const sbAdmOk = Boolean(s.simplybookCompanyLogin && s.hasSimplybookWidgetApiKey);
+      const sbV2Ok = Boolean(s.simplybookCompanyLogin && s.hasSimplybookWidgetApiKey);
       const bAdm = document.getElementById('badgeSimplybookAdmin');
-      bAdm.textContent = sbAdmOk
+      bAdm.textContent = sbV2Ok
         ? 'Smart Widget (Public v2): Configured'
         : (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword
             ? 'Admin REST v2: Configured'
             : 'Smart Widget (Public v2): Not Configured');
-      bAdm.className = 'badge' + ((sbAdmOk || (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword)) ? ' ok' : '');
+      bAdm.className = 'badge' + ((sbV2Ok || (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword)) ? ' ok' : '');
 
+      const nativeProcs = Array.isArray(paymentArchitecture?.nativeProcessors) ? paymentArchitecture.nativeProcessors : [];
+      const isNativeActive = paymentArchitecture?.mode === 'simplybook_native' || (sbV2Ok && nativeProcs.length > 0);
+      const bSrc = document.getElementById('badgePaymentSource');
+      if (isNativeActive) {
+        const procNames = nativeProcs.length
+          ? nativeProcs.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(', ')
+          : 'Accept Payments';
+        bSrc.textContent = 'Active Payments: SimplyBook Native (' + procNames + ')';
+        bSrc.className = 'badge ok';
+      } else {
+        bSrc.textContent = sbV2Ok
+          ? 'Active Payments: SimplyBook Native (Check Accept Payments)'
+          : 'Active Payments: Connector Fallback Keys';
+        bSrc.className = 'badge';
+      }
+
+      const prefix = isNativeActive ? 'Fallback ' : '';
       const bSt = document.getElementById('badgeStripe');
-      bSt.textContent = s.hasStripeSecretKey ? ('Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)')) : 'Stripe: Not Configured';
-      bSt.className = 'badge' + (s.hasStripeSecretKey && s.hasStripeWebhookSecret ? ' ok' : '');
+      bSt.textContent = s.hasStripeSecretKey
+        ? (prefix + 'Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)'))
+        : (prefix + 'Stripe: Not Configured');
+      bSt.className = 'badge' + (!isNativeActive && s.hasStripeSecretKey && s.hasStripeWebhookSecret ? ' ok' : '');
 
       const ppOk = Boolean(s.paypalClientId && s.hasPaypalClientSecret);
+      const ppModeText = ppOk ? (s.paypalMode === 'live' ? 'LIVE' : 'SANDBOX') : 'Not configured';
+      const ppDetEl = document.getElementById('paypalDetectedMode');
+      if (ppDetEl) {
+        ppDetEl.textContent = ppOk ? (ppModeText + ' (auto-detected from credentials)') : 'Not configured';
+      }
       const bPp = document.getElementById('badgePayPal');
-      bPp.textContent = ppOk ? ('PayPal: ' + s.paypalMode.toUpperCase() + (s.paypalWebhookId ? '' : ' (No Webhook ID)')) : 'PayPal: Not Configured';
-      bPp.className = 'badge' + (ppOk && s.paypalWebhookId ? ' ok' : '');
+      bPp.textContent = ppOk
+        ? (prefix + 'PayPal: ' + ppModeText + (s.paypalWebhookId ? '' : ' (No Webhook ID)'))
+        : (prefix + 'PayPal: Not Configured');
+      bPp.className = 'badge' + (!isNativeActive && ppOk && s.paypalWebhookId ? ' ok' : '');
 
       document.getElementById('lastUpdated').textContent = s.updatedAt
         ? ('Last saved: ' + new Date(s.updatedAt).toLocaleString())
@@ -415,7 +451,7 @@ function renderSettingsPage(shop) {
         showAlert('err', data.error || 'Failed to load store settings.');
         return;
       }
-      applySettings(data.settings);
+      applySettings(data.settings, data.paymentArchitecture);
     }
 
     document.getElementById('settingsForm').addEventListener('submit', async (e) => {
@@ -446,7 +482,6 @@ function renderSettingsPage(shop) {
         stripeWebhookSecret: document.getElementById('stripeWebhookSecret').value.trim(),
         clearStripeSecretKey: document.getElementById('clearStripeSecretKey').checked,
         clearStripeWebhookSecret: document.getElementById('clearStripeWebhookSecret').checked,
-        paypalMode: document.getElementById('paypalMode').value,
         paypalClientId: document.getElementById('paypalClientId').value.trim(),
         paypalClientSecret: document.getElementById('paypalClientSecret').value.trim(),
         paypalWebhookId: document.getElementById('paypalWebhookId').value.trim(),
@@ -467,8 +502,11 @@ function renderSettingsPage(shop) {
         if (!res.ok || !data.success) {
           showAlert('err', data.error || 'Failed to save settings.');
         } else {
-          applySettings(data.settings);
-          showAlert('ok', 'Store settings saved successfully.');
+          applySettings(data.settings, data.paymentArchitecture);
+          const ppNote = data.paypalDetection?.verified
+            ? (' PayPal environment auto-detected: ' + data.paypalDetection.mode.toUpperCase() + '.')
+            : '';
+          showAlert('ok', 'Store settings saved successfully.' + ppNote);
         }
       } catch (err) {
         showAlert('err', 'Network error while saving settings: ' + err.message);
@@ -547,14 +585,37 @@ settingsRouter.get('/app/settings', authenticateAdminEntry, (req, res) => {
     return res.type('html').send(renderSettingsPage(req.adminShop));
 });
 
+async function resolvePaymentArchitecture(fullConfig) {
+    if (!fullConfig?.simplybookCompanyLogin) {
+        return { mode: 'connector_fallback', publicV2Ok: false, nativeProcessors: [] };
+    }
+    try {
+        const probe = await probeSimplyBookPublicV2Auth(fullConfig);
+        const procs = Array.isArray(probe?.nativeProcessors) ? probe.nativeProcessors : [];
+        return {
+            mode: probe?.ok && procs.length > 0 ? 'simplybook_native' : 'connector_fallback',
+            publicV2Ok: Boolean(probe?.ok),
+            nativeProcessors: procs
+        };
+    } catch {
+        return {
+            mode: fullConfig.simplybookWidgetApiKey ? 'simplybook_native' : 'connector_fallback',
+            publicV2Ok: false,
+            nativeProcessors: []
+        };
+    }
+}
+
 // Admin API: load current store's settings (secrets masked)
 settingsRouter.get('/api/admin/settings', requireAdminApiAuth, async (req, res) => {
     try {
         const settings = await getPublicStoreSettings(req.adminShop);
         const full = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        const paymentArchitecture = await resolvePaymentArchitecture(full);
         return res.json({
             success: true,
             settings,
+            paymentArchitecture,
             providers: getPaymentProvidersStatus(full),
             endpoints: {
                 appProxy: `https://${req.adminShop}/apps/booking`,
@@ -572,10 +633,33 @@ settingsRouter.get('/api/admin/settings', requireAdminApiAuth, async (req, res) 
 // Admin API: save current store's settings
 settingsRouter.post('/api/admin/settings', requireAdminApiAuth, async (req, res) => {
     try {
-        const settings = await upsertStoreSettings(req.adminShop, req.body || {});
+        const existing = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        const body = { ...(req.body || {}) };
+
+        // Auto-detect PayPal environment (sandbox vs live) from credentials whenever present
+        const effectivePayPalId = body.paypalClientId !== undefined
+            ? String(body.paypalClientId || '').trim()
+            : (existing.paypalClientId || '');
+        const effectivePayPalSecret = body.clearPaypalClientSecret
+            ? ''
+            : (body.paypalClientSecret ? String(body.paypalClientSecret).trim() : (existing.paypalClientSecret || ''));
+
+        let paypalDetection = null;
+        if (effectivePayPalId && effectivePayPalSecret && !body.paypalMode) {
+            paypalDetection = await detectPayPalMode(effectivePayPalId, effectivePayPalSecret).catch(() => ({ mode: null, verified: false }));
+            if (paypalDetection?.verified && paypalDetection.mode) {
+                body.paypalMode = paypalDetection.mode;
+            }
+        }
+
+        const settings = await upsertStoreSettings(req.adminShop, body);
+        const full = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+        const paymentArchitecture = await resolvePaymentArchitecture(full);
         return res.json({
             success: true,
-            settings
+            settings,
+            paymentArchitecture,
+            paypalDetection
         });
     } catch (error) {
         console.error('[Settings] Save error:', error.message);

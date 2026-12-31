@@ -301,6 +301,42 @@ async function verifyPayPalWebhook(storeConfig, headers, webhookEvent) {
     return response.data?.verification_status === 'SUCCESS';
 }
 
+async function detectPayPalMode(clientId, clientSecret) {
+    const id = String(clientId || '').trim();
+    const secret = String(clientSecret || '').trim();
+    if (!id || !secret) {
+        return { mode: null, verified: false };
+    }
+
+    const auth = Buffer.from(`${id}:${secret}`).toString('base64');
+    const probe = async (mode, baseUrl) => {
+        const res = await axios.post(
+            `${baseUrl}/v1/oauth2/token`,
+            'grant_type=client_credentials',
+            {
+                headers: {
+                    Authorization: `Basic ${auth}`,
+                    'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                timeout: 6000
+            }
+        );
+        if (res.status >= 200 && res.status < 300 && res.data?.access_token) {
+            return mode;
+        }
+        throw new Error('No access token');
+    };
+
+    const [sandboxRes, liveRes] = await Promise.allSettled([
+        probe('sandbox', 'https://api-m.sandbox.paypal.com'),
+        probe('live', 'https://api-m.paypal.com')
+    ]);
+
+    if (liveRes.status === 'fulfilled') return { mode: 'live', verified: true };
+    if (sandboxRes.status === 'fulfilled') return { mode: 'sandbox', verified: true };
+    return { mode: null, verified: false };
+}
+
 function getPaymentProvidersStatus(storeConfig) {
     const stripeKey = storeConfig?.stripeSecretKey || '';
     const paypalId = storeConfig?.paypalClientId || '';
@@ -329,5 +365,6 @@ module.exports = {
     getPayPalOrder,
     verifyPayPalWebhook,
     getPayPalBaseUrl,
+    detectPayPalMode,
     getPaymentProvidersStatus
 };

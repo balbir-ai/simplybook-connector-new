@@ -150,15 +150,15 @@ function formatAppointmentRecord(r, timezone, durationMap = {}) {
     const sid = r.serviceId ? String(r.serviceId) : null;
     const dur = r.serviceDuration ?? (sid && durationMap[sid] ? durationMap[sid] : null);
     return {
-        appointment_id: r.bookingId || r.id || null,
-        appointment_code: r.bookingCode || null,
+        appointment_id: r.simplybookBookingId || r.bookingId || r.id || null,
+        appointment_code: r.simplybookBookingCode || r.bookingCode || null,
         service_id: sid,
         service_name: r.serviceName || null,
-        provider_id: r.providerId || null,
+        provider_id: r.providerId ? String(r.providerId) : null,
         provider_name: r.providerName || null,
         duration: dur !== null && dur !== undefined ? Number(dur) : null,
-        date: r.appointmentDate || null,
-        time: r.appointmentTime || null,
+        date: r.appointmentDate || r.date || null,
+        time: r.appointmentTime || r.time || null,
         timezone: timezone || 'UTC',
         status: r.status || 'confirmed'
     };
@@ -456,9 +456,14 @@ function buildConsultationDatacxPayload({
     messageId = null
 }) {
     const now = new Date().toISOString();
-    const tz = booking.timezone || 'UTC';
+    const tz = booking.timezone || booking.storeTimezone || storeConfig?.storeTimezone || 'UTC';
     const shop = storeConfig?.shop || booking.shop || '';
     const storefrontOrigin = resolveStorefrontOrigin(storeConfig, shop);
+    const bookingPagePath = (storeConfig?.bookingPagePath || '/pages/booking-appointment').trim();
+    const svcIdStr = booking.serviceId ? String(booking.serviceId) : '';
+    const consultationBookingUrl = booking.bookingUrl || (storefrontOrigin
+        ? `${storefrontOrigin}${bookingPagePath.startsWith('/') ? bookingPagePath : `/${bookingPagePath}`}${svcIdStr ? `?service_id=${encodeURIComponent(svcIdStr)}` : ''}`
+        : '');
 
     const ctx = {
         customer_name: booking.customerName || '',
@@ -467,16 +472,19 @@ function buildConsultationDatacxPayload({
         client_id: booking.clientId ? String(booking.clientId) : '',
         shopify_customer_id: booking.shopifyCustomerId ? String(booking.shopifyCustomerId) : '',
 
+        simplybook_invoice_id: booking.invoiceId ? String(booking.invoiceId) : '',
         appointment_id: booking.bookingId ? String(booking.bookingId) : null,
         appointment_code: booking.bookingCode ? String(booking.bookingCode) : null,
         appointment_service: booking.serviceName || null,
-        appointment_service_id: booking.serviceId ? String(booking.serviceId) : null,
+        appointment_service_id: svcIdStr || null,
         appointment_provider: booking.providerName || null,
+        appointment_provider_id: booking.providerId ? String(booking.providerId) : null,
         appointment_duration: booking.serviceDuration ? Number(booking.serviceDuration) : null,
-        appointment_date: booking.date || null,
-        appointment_time: booking.time || null,
+        appointment_date: booking.date || booking.appointmentDate || null,
+        appointment_time: booking.time || booking.appointmentTime || null,
         appointment_timezone: tz,
         appointment_status: booking.status || 'confirmed',
+        booking_url: consultationBookingUrl,
 
         original_price: Number(booking.originalPrice ?? 0),
         tax: Number(booking.taxAmount ?? 0),
@@ -484,8 +492,11 @@ function buildConsultationDatacxPayload({
         final_amount: Number(booking.finalAmount ?? 0),
         paid_amount: Number(booking.paidAmount ?? 0),
         currency: booking.currency || storeConfig?.currency || 'USD',
-        coupon_applied: Boolean(booking.couponCode),
+        coupon_applied: Boolean(booking.couponApplied || booking.couponCode),
         coupon_code: booking.couponCode || '',
+        coupon_title: booking.couponTitle || '',
+        discount_type: booking.discountType || '',
+        discount_value: Number(booking.discountValue ?? 0),
         payment_method: booking.paymentMethod || '',
         payment_status: booking.paymentStatus || '',
         transaction_id: booking.transactionId || '',
@@ -493,6 +504,7 @@ function buildConsultationDatacxPayload({
         trigger_reference: rule?.triggerReference || eventName,
         rule_scope: 'consultation',
         responsible_team: rule?.responsibleTeam || '',
+        automation_managed_by: 'brevo',
         event_timestamp: now,
         storefront_domain: storefrontOrigin,
         shop
@@ -727,6 +739,7 @@ function buildAutomationConfigPayload({
         range_mode: r.rangeMode || 'start_day',
         send_hour: r.sendHour ?? 9,
         responsible_team: r.responsibleTeam || '',
+        description: r.description || '',
         include_booking_urls: r.includeBookingUrls !== false,
         custom_properties: Array.isArray(r.propertyMappings) ? r.propertyMappings : []
     }));
