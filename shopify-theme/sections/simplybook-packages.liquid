@@ -1572,8 +1572,9 @@
     const rmCpnBtn = coLines.querySelector('[data-sbp-rm-coupon]');
     if (rmCpnBtn) {
       rmCpnBtn.addEventListener('click', async () => {
-        if (coState.activeInvoice?.id && coState.appliedCoupon?.instanceId) {
+        if (coState.activeInvoice?.id) {
           const activeTok = getActiveClientToken();
+          rmCpnBtn.disabled = true;
           try {
             const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(coState.activeInvoice.id)}/promo/remove`, {
               method: 'POST',
@@ -1581,15 +1582,26 @@
               credentials: 'same-origin',
               headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({
-                instanceId: coState.appliedCoupon.instanceId,
+                instanceId: coState.appliedCoupon?.instanceId || '',
                 ...(activeTok ? { clientSessionToken: activeTok } : {})
               })
             });
             const json = await parseJsonSafely(res);
-            if (res.ok && json && json.success && json.invoice) {
-              applyPkgInvoiceSnapshot(json.invoice);
+            if (!res.ok || !json || !json.success || !json.invoice) {
+              coCouponMsg.style.color = '#9e2412';
+              coCouponMsg.textContent = (json && json.error) || 'Could not remove coupon right now.';
+              coCouponMsg.hidden = false;
+              rmCpnBtn.disabled = false;
+              return;
             }
-          } catch {}
+            applyPkgInvoiceSnapshot(json.invoice);
+          } catch {
+            coCouponMsg.style.color = '#9e2412';
+            coCouponMsg.textContent = 'Could not remove coupon right now.';
+            coCouponMsg.hidden = false;
+            rmCpnBtn.disabled = false;
+            return;
+          }
         } else {
           coState.appliedCoupon = null;
         }

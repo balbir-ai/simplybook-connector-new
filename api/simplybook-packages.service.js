@@ -487,24 +487,65 @@ async function initiateSimplyBookNativePayment(storeConfig, clientPublicV2Token,
         };
     }
 
-    const params = {
-        invoice_id: Number(invoiceId) || invoiceId,
-        system: matchedSystem
-    };
-    if (callbackUrl && /^https?:\/\//i.test(callbackUrl)) {
-        params.callback_url = callbackUrl;
-    }
-
-    try {
-        const res = await axios.get(`${SIMPLYBOOK_REST_V2_URL}/public/payment-processor/pay`, {
+    const callPay = async (includeCallback) => {
+        const reqParams = {
+            invoice_id: Number(invoiceId) || invoiceId,
+            system: matchedSystem
+        };
+        if (includeCallback && callbackUrl && /^https?:\/\//i.test(callbackUrl)) {
+            reqParams.callback_url = callbackUrl;
+        }
+        return axios.get(`${SIMPLYBOOK_REST_V2_URL}/public/payment-processor/pay`, {
             headers: buildPublicV2Headers(company, clientPublicV2Token),
-            params,
+            params: reqParams,
             timeout: 15000
         });
+    };
+
+    try {
+        let res;
+        let usedCallback = Boolean(callbackUrl && /^https?:\/\//i.test(callbackUrl));
+        try {
+            res = await callPay(usedCallback);
+        } catch (firstErr) {
+            const st = firstErr?.response?.status;
+            const rawBody = firstErr?.response?.data;
+            const preview = typeof rawBody === 'string'
+                ? rawBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260)
+                : JSON.stringify(rawBody || '').slice(0, 260);
+            console.error(
+                `[SimplyBook Native Pay:${company}] GET /public/payment-processor/pay failed (invoice=${invoiceId}, system=${matchedSystem}, callbackLen=${usedCallback ? callbackUrl.length : 0}, HTTP ${st || 'ERR'}):`,
+                preview || firstErr.message
+            );
+            // If SimplyBook returned 500/400 when callback_url was sent, retry ONCE without callback_url
+            // to isolate callback_url rejections while logging the exact upstream response.
+            if (usedCallback && (st === 500 || st === 400)) {
+                try {
+                    res = await callPay(false);
+                    usedCallback = false;
+                    console.warn(`[SimplyBook Native Pay:${company}] Retry without callback_url SUCCEEDED for invoice ${invoiceId} (${matchedSystem}).`);
+                } catch (retryErr) {
+                    const rst = retryErr?.response?.status;
+                    const rBody = retryErr?.response?.data;
+                    const rPreview = typeof rBody === 'string'
+                        ? rBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260)
+                        : JSON.stringify(rBody || '').slice(0, 260);
+                    console.error(
+                        `[SimplyBook Native Pay:${company}] Retry WITHOUT callback_url also failed (invoice=${invoiceId}, system=${matchedSystem}, HTTP ${rst || 'ERR'}):`,
+                        rPreview || retryErr.message
+                    );
+                    throw retryErr;
+                }
+            } else {
+                throw firstErr;
+            }
+        }
+
         const data = res.data || {};
         return {
             supported: true,
             processorSystem: matchedSystem,
+            usedCallbackUrl: usedCallback,
             redirectUrl: data.redirect_url || null,
             inlineContent: data.inline_content || null,
             template: data.template || null,
@@ -513,8 +554,18 @@ async function initiateSimplyBookNativePayment(storeConfig, clientPublicV2Token,
         };
     } catch (err) {
         const status = err?.response?.status;
-        const wrapped = new Error(extractApiError(err, `SimplyBook native payment (${matchedSystem}) could not be started`));
+        const rawBody = err?.response?.data;
+        const extracted = extractApiError(err, `SimplyBook native payment (${matchedSystem}) could not be started`);
+        const detail = typeof rawBody === 'string' && rawBody.trim()
+            ? rawBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180)
+            : '';
+        const msg = extracted && extracted !== `Request failed with status code ${status}`
+            ? extracted
+            : `SimplyBook payment initiation (${matchedSystem}) returned HTTP ${status || 'error'}${detail ? `: ${detail}` : ''}`;
+        const wrapped = new Error(msg);
         wrapped.statusCode = status === 401 ? 401 : 502;
+        wrapped.upstreamStatus = status || null;
+        wrapped.upstreamEndpoint = '/public/payment-processor/pay';
         if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
         throw wrapped;
     }
@@ -555,20 +606,33 @@ function summarizeSimplyBookInvoice(inv, fallbackCurrency = 'USD') {
         : lines.reduce((s, l) => s + Number(l.taxAmount || 0), 0);
 
     const linePriceSum = lines.reduce((s, l) => s + (Number(l.price || 0) * Math.max(1, Number(l.qty || 1))), 0);
-    const discountAmount = Number(Math.abs(Number(inv.discount ?? 0)).toFixed(2));
+    const lineDiscountSum = lines.reduce((s, l) => s + Math.abs(Number(l.discount || 0)), 0);
     const finalAmount = Number(Math.max(0, Number(inv.amount ?? 0)).toFixed(2));
+    const topDiscount = Math.abs(Number(inv.discount ?? inv.discount_amount ?? 0));
+    const inferredDiscount = linePriceSum > 0
+        ? Math.max(0, Number((linePriceSum + taxSum - finalAmount).toFixed(2)))
+        : 0;
+    const discountAmount = Number(
+        (topDiscount > 0 ? topDiscount : (lineDiscountSum > 0 ? lineDiscountSum : inferredDiscount)).toFixed(2)
+    );
     const originalPrice = Number(
         (linePriceSum > 0 ? linePriceSum : Math.max(0, finalAmount + discountAmount - taxSum)).toFixed(2)
     );
     const currency = String(inv.currency || fallbackCurrency || 'USD').trim().toUpperCase();
 
-    const promoInst = Array.isArray(inv.promotion_instances) && inv.promotion_instances.length
-        ? inv.promotion_instances[0]
+    const rawPromoInstances = Array.isArray(inv.promotion_instances)
+        ? inv.promotion_instances
+        : (inv.promotion_instances && typeof inv.promotion_instances === 'object'
+            ? Object.values(inv.promotion_instances)
+            : []);
+    const promoInst = rawPromoInstances.find((p) => p && typeof p === 'object') || null;
+    const promoInstId = promoInst
+        ? (promoInst.id ?? promoInst.instance_id ?? promoInst.promotion_instance_id ?? null)
         : null;
     const appliedPromo = promoInst
         ? {
-            instanceId: promoInst.id !== undefined && promoInst.id !== null ? String(promoInst.id) : null,
-            code: String(promoInst.code || '').trim(),
+            instanceId: promoInstId !== undefined && promoInstId !== null ? String(promoInstId) : null,
+            code: String(promoInst.code || promoInst.promotion?.code || '').trim(),
             title: String(promoInst.promotion?.name || promoInst.name || promoInst.code || '').trim(),
             discountType: String(promoInst.promotion?.discount_type || '').toLowerCase().includes('percent') ? 'percentage' : 'fixed',
             discountValue: Number(promoInst.promotion?.discount ?? discountAmount),
@@ -858,20 +922,40 @@ async function initiateSimplyBookFreeInvoicePayment(storeConfig, clientPublicV2T
 /**
  * Fetches an invoice directly from SimplyBook Public REST API v2 (`GET /public/invoice/item/id/{id}`)
  * using the client's Public v2 token (NO Admin API credentials required!).
+ * Automatically retries WITHOUT `include` if SimplyBook rejects or 500s on relation expansion.
  */
-async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invoiceId, include = 'lines.bookings.service,lines.bookings.provider') {
+async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invoiceId, include = '') {
     const company = (storeConfig?.simplybookCompanyLogin || '').trim();
     if (!company || !clientPublicV2Token || !invoiceId) return null;
 
-    const res = await axios.get(
-        `${SIMPLYBOOK_REST_V2_URL}/public/invoice/item/id/${encodeURIComponent(invoiceId)}`,
-        {
-            headers: buildPublicV2Headers(company, clientPublicV2Token),
+    const url = `${SIMPLYBOOK_REST_V2_URL}/public/invoice/item/id/${encodeURIComponent(invoiceId)}`;
+    const headers = buildPublicV2Headers(company, clientPublicV2Token);
+
+    try {
+        const res = await axios.get(url, {
+            headers,
             params: include ? { include } : undefined,
             timeout: 12000
+        });
+        return res.data || null;
+    } catch (err) {
+        const st = err?.response?.status;
+        if (include && (st === 500 || st === 400)) {
+            console.warn(
+                `[SimplyBook Invoice:${company}] GET /public/invoice/item/id/${invoiceId} with include="${include}" returned HTTP ${st}; retrying without include.`
+            );
+            const fallbackRes = await axios.get(url, { headers, timeout: 12000 });
+            return fallbackRes.data || null;
         }
-    );
-    return res.data || null;
+        const detail = extractApiError(err, `SimplyBook invoice fetch failed (HTTP ${st || 'ERR'})`);
+        console.error(`[SimplyBook Invoice:${company}] GET /public/invoice/item/id/${invoiceId} failed (HTTP ${st || 'ERR'}):`, detail);
+        const wrapped = new Error(detail);
+        wrapped.statusCode = st === 401 ? 401 : (st === 404 ? 404 : 502);
+        wrapped.upstreamStatus = st || null;
+        wrapped.upstreamEndpoint = '/public/invoice/item/id';
+        if (st === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
+    }
 }
 
 /**

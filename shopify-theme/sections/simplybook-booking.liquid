@@ -2984,8 +2984,9 @@
   });
 
   async function removeAppliedPromo() {
-    if (state.paymentConfig.nativeInvoiceSupported && state.activeInvoice?.id && state.appliedPromo?.instanceId) {
+    if (state.paymentConfig.nativeInvoiceSupported && state.activeInvoice?.id) {
       const activeTok = getActiveClientToken();
+      if (promoApplyBtn) promoApplyBtn.disabled = true;
       try {
         const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(state.activeInvoice.id)}/promo/remove`, {
           method: 'POST',
@@ -2993,15 +2994,30 @@
           credentials: 'same-origin',
           cache: 'no-store',
           body: JSON.stringify({
-            instanceId: state.appliedPromo.instanceId,
+            instanceId: state.appliedPromo?.instanceId || '',
             ...(activeTok ? { clientSessionToken: activeTok } : {})
           })
         });
         const json = await parseJsonSafely(res, 'remove-promo');
-        if (res.ok && json && json.success && json.invoice) {
-          applyInvoiceSnapshot(json.invoice);
+        if (!res.ok || !json || !json.success || !json.invoice) {
+          if (promoMsgEl) {
+            promoMsgEl.style.color = '#9e2412';
+            promoMsgEl.textContent = (json && json.error) || 'Could not remove voucher code right now. Please try again.';
+            promoMsgEl.hidden = false;
+          }
+          return;
         }
-      } catch {}
+        applyInvoiceSnapshot(json.invoice);
+      } catch {
+        if (promoMsgEl) {
+          promoMsgEl.style.color = '#9e2412';
+          promoMsgEl.textContent = 'Could not remove voucher code right now. Please try again.';
+          promoMsgEl.hidden = false;
+        }
+        return;
+      } finally {
+        if (promoApplyBtn) promoApplyBtn.disabled = false;
+      }
     } else {
       state.appliedPromo = null;
     }

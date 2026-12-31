@@ -1087,6 +1087,60 @@ async function releaseBookingAttemptByBookingId(shop, bookingId) {
     );
 }
 
+async function saveEphemeralRecord(key, payload, { shop = '', ttlMs = 6 * 60 * 60 * 1000 } = {}) {
+    if (!key) return null;
+    const expiresAt = new Date(Date.now() + ttlMs);
+    const db = getPool();
+
+    if (!db) {
+        memoryBookingAttempts.set(key, {
+            attemptKey: key,
+            shop: String(shop || ''),
+            status: 'ephemeral',
+            bookingId: null,
+            response: payload || null,
+            expiresAt: expiresAt.getTime()
+        });
+        return key;
+    }
+
+    await ensureSchema();
+    await db.query(
+        `INSERT INTO booking_attempts (attempt_key, shop, status, booking_id, response_json, expires_at, updated_at)
+         VALUES ($1, $2, 'ephemeral', NULL, $3, $4, NOW())
+         ON CONFLICT (attempt_key) DO UPDATE SET
+            shop = EXCLUDED.shop,
+            status = 'ephemeral',
+            response_json = EXCLUDED.response_json,
+            expires_at = EXCLUDED.expires_at,
+            updated_at = NOW()`,
+        [key, String(shop || ''), payload ? JSON.stringify(payload) : null, expiresAt]
+    );
+    return key;
+}
+
+async function getEphemeralRecord(key) {
+    if (!key) return null;
+    const now = Date.now();
+    const db = getPool();
+
+    if (!db) {
+        const cur = memoryBookingAttempts.get(key);
+        if (!cur || (cur.expiresAt && cur.expiresAt <= now)) return null;
+        return cur.response || null;
+    }
+
+    await ensureSchema();
+    const { rows } = await db.query(
+        'SELECT response_json, expires_at FROM booking_attempts WHERE attempt_key = $1 LIMIT 1',
+        [key]
+    );
+    const row = rows[0];
+    if (!row) return null;
+    if (row.expires_at && new Date(row.expires_at).getTime() <= now) return null;
+    return row.response_json || null;
+}
+
 module.exports = {
     DEFAULT_COUNTRY_FIELD_HASH,
     normalizeShop,
@@ -1104,5 +1158,7 @@ module.exports = {
     claimBookingAttempt,
     updateBookingAttempt,
     releaseBookingAttempt,
-    releaseBookingAttemptByBookingId
+    releaseBookingAttemptByBookingId,
+    saveEphemeralRecord,
+    getEphemeralRecord
 };

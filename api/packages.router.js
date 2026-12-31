@@ -7,7 +7,9 @@ const {
     releasePaymentConfirmation,
     claimBookingAttempt,
     updateBookingAttempt,
-    releaseBookingAttempt
+    releaseBookingAttempt,
+    saveEphemeralRecord,
+    getEphemeralRecord
 } = require('./db');
 const {
     createPackagePurchase,
@@ -656,19 +658,54 @@ function createPackagesRouter(rpcDeps) {
 
             const invoiceId = String(req.params.invoiceId || '').trim();
             const instanceId = String(req.params.instanceId || req.body?.instanceId || '').trim();
-            if (!invoiceId || !instanceId) {
-                return res.status(400).json({ success: false, error: 'Missing invoiceId or promo instanceId.' });
+            if (!invoiceId) {
+                return res.status(400).json({ success: false, error: 'Missing invoiceId.' });
             }
 
-            const { invoice } = await removePromotionFromSimplyBookInvoice(
-                storeConfig,
-                clientSession.publicV2Token,
-                invoiceId,
-                instanceId
-            );
+            // If client didn't have promo instanceId cached, resolve active promotion instance(s) directly from SimplyBook!
+            let idsToRemove = instanceId ? [instanceId] : [];
+            if (idsToRemove.length === 0) {
+                const liveRaw = await getSimplyBookPublicInvoice(storeConfig, clientSession.publicV2Token, invoiceId);
+                const livePromos = Array.isArray(liveRaw?.promotion_instances)
+                    ? liveRaw.promotion_instances
+                    : (liveRaw?.promotion_instances && typeof liveRaw.promotion_instances === 'object'
+                        ? Object.values(liveRaw.promotion_instances)
+                        : []);
+                idsToRemove = livePromos
+                    .map((p) => p && (p.id ?? p.instance_id ?? p.promotion_instance_id))
+                    .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+                    .map((v) => String(v).trim());
 
-            return res.json({ success: true, invoice });
+                if (idsToRemove.length === 0 && liveRaw) {
+                    return res.json({
+                        success: true,
+                        invoice: summarizeSimplyBookInvoice(liveRaw, storeConfig.currency || 'USD')
+                    });
+                }
+            }
+
+            let updatedInvoice = null;
+            for (const pid of idsToRemove) {
+                const removed = await removePromotionFromSimplyBookInvoice(
+                    storeConfig,
+                    clientSession.publicV2Token,
+                    invoiceId,
+                    pid
+                );
+                updatedInvoice = removed.invoice;
+            }
+
+            // Re-fetch authoritative invoice from SimplyBook if lines or totals were omitted in DELETE response
+            if (!updatedInvoice || !Array.isArray(updatedInvoice.lines) || updatedInvoice.lines.length === 0) {
+                const refreshed = await getSimplyBookPublicInvoice(storeConfig, clientSession.publicV2Token, invoiceId).catch(() => null);
+                if (refreshed) {
+                    updatedInvoice = summarizeSimplyBookInvoice(refreshed, storeConfig.currency || 'USD');
+                }
+            }
+
+            return res.json({ success: true, invoice: updatedInvoice });
         } catch (error) {
+            console.error('[Invoice Promo Remove] Error:', error.message);
             return res.status(error.statusCode || 500).json({
                 success: false,
                 code: error.code || undefined,
@@ -932,8 +969,12 @@ function createPackagesRouter(rpcDeps) {
                 return res.status(400).json({ success: false, error: 'Unsupported paymentProvider. Use "stripe" or "paypal".' });
             }
 
+            // Store consultation return metadata & encrypted client token server-side so callback_url
+            // stays short (~95 chars) instead of embedding >1,000-char signed tokens in SimplyBook's query string!
             const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
-            const returnToken = signToken(
+            const returnRef = crypto.randomBytes(12).toString('hex');
+            await saveEphemeralRecord(
+                `consult_ret:${returnRef}`,
                 {
                     kind: 'sb_consult_return',
                     shop: shop || '',
@@ -954,9 +995,9 @@ function createPackagesRouter(rpcDeps) {
                     clientPhone: clientSession.phone || '',
                     ctEnc: encryptSecret(clientSession.publicV2Token)
                 },
-                6 * 60 * 60
+                { shop: shop || 'default', ttlMs: 6 * 60 * 60 * 1000 }
             );
-            const callbackUrl = `${baseUrl}/api/consultation/simplybook-return?token=${encodeURIComponent(returnToken)}`;
+            const callbackUrl = `${baseUrl}/api/consultation/simplybook-return?ref=${encodeURIComponent(returnRef)}`;
 
             const nativePay = await initiateSimplyBookNativePayment(storeConfig, clientSession.publicV2Token, {
                 invoiceId: inv.id,
@@ -1008,9 +1049,17 @@ function createPackagesRouter(rpcDeps) {
                 paymentUrl
             });
         } catch (error) {
+            console.error('[Consultation Invoice Pay] Error:', {
+                message: error.message,
+                statusCode: error.statusCode,
+                upstreamStatus: error.upstreamStatus || error?.response?.status || null,
+                upstreamEndpoint: error.upstreamEndpoint || error?.config?.url || null
+            });
             return res.status(error.statusCode || 500).json({
                 success: false,
                 code: error.code || undefined,
+                upstreamStatus: error.upstreamStatus || error?.response?.status || undefined,
+                upstreamEndpoint: error.upstreamEndpoint || undefined,
                 requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
                 error: error.message
             });
@@ -1392,10 +1441,10 @@ function createPackagesRouter(rpcDeps) {
             const paymentAmount = finalAmount.toFixed(2);
 
             // PRIMARY FLOW: SimplyBook Native Accept Payments (`GET /public/payment-processor/pay`)
-            // SimplyBook handles Stripe/PayPal Checkout, confirms payment, activates the package
-            // in SimplyBook's native Packages report, creates native credits, and auto-cancels
-            // unpaid invoices — ZERO Admin REST v2 credentials or manual approval needed!
-            const sbReturnToken = signToken(
+            // Store return context in Postgres/DB under a short 24-hex ref so callback_url stays compact (~90 chars).
+            const pkgReturnRef = crypto.randomBytes(12).toString('hex');
+            await saveEphemeralRecord(
+                `pkg_ret:${pkgReturnRef}`,
                 {
                     kind: 'sb_pkg_return',
                     shop: shop || '',
@@ -1403,9 +1452,9 @@ function createPackagesRouter(rpcDeps) {
                     invoiceId: nativeInvoice.invoiceId,
                     attemptKey
                 },
-                6 * 60 * 60
+                { shop: shop || 'default', ttlMs: 6 * 60 * 60 * 1000 }
             );
-            const sbCallbackUrl = `${baseUrl}/api/packages/simplybook-return?token=${encodeURIComponent(sbReturnToken)}`;
+            const sbCallbackUrl = `${baseUrl}/api/packages/simplybook-return?ref=${encodeURIComponent(pkgReturnRef)}`;
 
             const nativePay = await initiateSimplyBookNativePayment(storeConfig, activeClientToken, {
                 invoiceId: nativeInvoice.invoiceId,
@@ -2319,8 +2368,11 @@ function createPackagesRouter(rpcDeps) {
     // Emits complete DataCX event immediately upon verified activation.
     cronRouter.get('/packages/simplybook-return', async (req, res) => {
         res.set('Cache-Control', 'no-store');
+        const ref = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
         const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-        const decoded = verifyToken(token);
+        const decoded = ref
+            ? await getEphemeralRecord(`pkg_ret:${ref}`)
+            : (token ? verifyToken(token) : null);
         if (!decoded || decoded.kind !== 'sb_pkg_return' || !decoded.purchaseId) {
             return res.status(400).json({ success: false, error: 'Invalid or expired SimplyBook payment return token.' });
         }
@@ -2412,8 +2464,11 @@ function createPackagesRouter(rpcDeps) {
     // Emits DataCX `booking_confirmed` event ONLY after verified SimplyBook confirmation (`status === 'paid'`).
     cronRouter.get('/consultation/simplybook-return', async (req, res) => {
         res.set('Cache-Control', 'no-store');
+        const ref = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
         const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-        const decoded = verifyToken(token);
+        const decoded = ref
+            ? await getEphemeralRecord(`consult_ret:${ref}`)
+            : (token ? verifyToken(token) : null);
         if (!decoded || decoded.kind !== 'sb_consult_return' || !decoded.invoiceId) {
             return res.status(400).json({ success: false, error: 'Invalid or expired SimplyBook consultation return token.' });
         }
