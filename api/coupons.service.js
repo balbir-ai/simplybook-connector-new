@@ -1,3 +1,6 @@
+const axios = require('axios');
+
+const SIMPLYBOOK_REST_V2_URL = 'https://user-api-v2.simplybook.me';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Brief per-store cache of RPC methods that returned -32601 (Method not found) or -32001 (Plugin disabled)
@@ -264,18 +267,292 @@ function evaluateNormalizedCoupon(rawCoupon, {
     };
 }
 
+function extractV2PromoError(err, fallback = 'Invalid promo code') {
+    const d = err?.response?.data;
+    if (d && typeof d === 'object') {
+        const nested = typeof d.data === 'object' && d.data
+            ? Object.values(d.data).flat().filter(Boolean).join('; ')
+            : '';
+        const msg = [d.message || d.error, nested].filter(Boolean).join(': ').trim();
+        if (msg) return msg;
+    }
+    return err?.message || fallback;
+}
+
+function formatIntakeFieldsForV2(resolvedFields = {}, intakeFields = []) {
+    const metaByName = {};
+    for (const f of Array.isArray(intakeFields) ? intakeFields : []) {
+        if (f?.name) metaByName[String(f.name)] = f;
+    }
+    const out = [];
+    for (const [key, val] of Object.entries(resolvedFields || {})) {
+        if (key === 'promocode' || val === undefined || val === null || val === '') continue;
+        const meta = metaByName[key];
+        const entry = { field: key, value: val };
+        if (meta?.id !== undefined && meta?.id !== null && Number.isFinite(Number(meta.id))) {
+            entry.id = Number(meta.id);
+        }
+        out.push(entry);
+    }
+    return out;
+}
+
+/**
+ * Validates a promo/coupon code directly against SimplyBook's native Coupons & Gift Cards
+ * discount engine via Public REST API v2 (`POST /public/invoice/promotion/id/{invoiceId}`).
+ * Enforces ALL actual SimplyBook rules (active status, expiry, usage limits, client type,
+ * service/package restrictions, booking restrictions, taxes, and exact discount amount),
+ * then IMMEDIATELY removes the promo and draft line in `finally` so zero bookings/slots
+ * are held and promo usage count is never consumed during preview/validation.
+ */
+async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token, {
+    code,
+    targetType = 'consultation',
+    packageId = null,
+    startDate = null,
+    serviceId = null,
+    providerId = null,
+    startDateTime = null,
+    count = 1,
+    additionalFields = {},
+    intakeFields = [],
+    basePrice = 0,
+    taxAmount = 0,
+    currency = 'USD'
+} = {}) {
+    const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
+    const trimmed = String(code || '').trim();
+    if (!company || !clientPublicV2Token || !trimmed) {
+        return { attempted: false, valid: false, error: 'Missing SimplyBook client session or promo code.' };
+    }
+
+    const canTestPackage = targetType === 'package' && Boolean(packageId);
+    const canTestConsultation = targetType === 'consultation' && Boolean(serviceId && providerId && startDateTime);
+    if (!canTestPackage && !canTestConsultation) {
+        return { attempted: false, valid: false, error: 'Missing order context for SimplyBook coupon validation.' };
+    }
+
+    const makeHeaders = (tok) => ({
+        'X-Company-Login': company,
+        'X-Token': tok,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+    });
+
+    let activeToken = clientPublicV2Token;
+    let invoiceId = null;
+    let lineId = null;
+    let previewBookingId = null;
+    let appliedPromoInstanceId = null;
+
+    try {
+        // 1. Create temporary draft 'new' invoice for the authenticated client
+        const invRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice`,
+            {
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
+            },
+            { headers: makeHeaders(activeToken), timeout: 12000 }
+        );
+        invoiceId = invRes.data?.id ? String(invRes.data.id) : null;
+        if (invRes.data?.token) activeToken = invRes.data.token;
+        if (!invoiceId) {
+            return { attempted: true, valid: false, error: 'Could not initialize SimplyBook draft invoice for promo validation.' };
+        }
+
+        // 2. Attach either the package or consultation line to the draft invoice
+        let prePromoInvoice = null;
+        if (canTestPackage) {
+            const safeStart = ISO_DATE_RE.test(String(startDate || ''))
+                ? String(startDate)
+                : new Date().toISOString().slice(0, 10);
+            const addRes = await axios.post(
+                `${SIMPLYBOOK_REST_V2_URL}/public/invoice/add-package/id/${encodeURIComponent(invoiceId)}`,
+                {
+                    package_id: Number(packageId) || packageId,
+                    start_date: safeStart
+                },
+                { headers: makeHeaders(activeToken), timeout: 12000 }
+            );
+            prePromoInvoice = addRes.data;
+            const lines = Array.isArray(prePromoInvoice?.lines) ? prePromoInvoice.lines : [];
+            const pkgLine = lines.find((l) => l && (l.package_id !== undefined || l.type === 'package')) || lines[0];
+            if (pkgLine?.id) lineId = String(pkgLine.id);
+        } else {
+            const normalizedDt = String(startDateTime).trim();
+            const bookRes = await axios.post(
+                `${SIMPLYBOOK_REST_V2_URL}/public/booking/item`,
+                {
+                    invoice_id: Number(invoiceId) || invoiceId,
+                    service_id: Number(serviceId) || serviceId,
+                    provider_id: Number(providerId) || providerId,
+                    start_datetime: normalizedDt,
+                    count: Math.max(1, parseInt(count, 10) || 1),
+                    additional_fields: formatIntakeFieldsForV2(additionalFields, intakeFields),
+                    terms: {
+                        simplybook_terms: true,
+                        user_terms: true,
+                        cancellation_terms: true
+                    }
+                },
+                { headers: makeHeaders(activeToken), timeout: 15000 }
+            );
+            if (bookRes.data?.token) activeToken = bookRes.data.token;
+            const bookingsArr = Array.isArray(bookRes.data?.bookings) ? bookRes.data.bookings : [];
+            const created = bookingsArr[0] || bookRes.data;
+            if (created?.id) previewBookingId = String(created.id);
+            if (bookRes.data?.invoice) {
+                prePromoInvoice = bookRes.data.invoice;
+            } else {
+                const invFetch = await axios.get(
+                    `${SIMPLYBOOK_REST_V2_URL}/public/invoice/item/id/${encodeURIComponent(invoiceId)}`,
+                    { headers: makeHeaders(activeToken), timeout: 10000 }
+                ).catch(() => null);
+                prePromoInvoice = invFetch?.data || null;
+            }
+            const lines = Array.isArray(prePromoInvoice?.lines) ? prePromoInvoice.lines : [];
+            if (lines[0]?.id) lineId = String(lines[0].id);
+        }
+
+        const preAmount = Number(prePromoInvoice?.amount ?? basePrice ?? 0);
+        const preLines = Array.isArray(prePromoInvoice?.lines) ? prePromoInvoice.lines : [];
+        const preLinePrice = Number(preLines[0]?.price ?? basePrice ?? preAmount ?? 0);
+
+        // 3. Apply the promo code via SimplyBook's native discount engine!
+        let promoInv;
+        try {
+            const promoRes = await axios.post(
+                `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}`,
+                { code: trimmed },
+                { headers: makeHeaders(activeToken), timeout: 12000 }
+            );
+            promoInv = promoRes.data;
+        } catch (promoErr) {
+            const status = promoErr?.response?.status;
+            const msg = extractV2PromoError(promoErr, 'Invalid promo code');
+            if (status === 401) {
+                return {
+                    attempted: true,
+                    valid: false,
+                    code: 'CLIENT_AUTH_REQUIRED',
+                    requireClientAuth: true,
+                    error: 'Your session has expired. Please sign in again to validate your promo code.'
+                };
+            }
+            return {
+                attempted: true,
+                valid: false,
+                error: msg || 'Invalid promo code'
+            };
+        }
+
+        const promoInst = Array.isArray(promoInv?.promotion_instances) && promoInv.promotion_instances.length
+            ? promoInv.promotion_instances[0]
+            : null;
+        if (promoInst?.id) appliedPromoInstanceId = String(promoInst.id);
+
+        const promoDef = promoInst?.promotion || {};
+        const taxSum = Array.isArray(promoInv?.taxes)
+            ? promoInv.taxes.reduce((s, t) => s + Number(t?.amount || 0), 0)
+            : Number(taxAmount || 0);
+        const postAmount = Number(promoInv?.amount ?? 0);
+        const safeOrig = Number.isFinite(preLinePrice) && preLinePrice > 0 ? preLinePrice : Number(basePrice || preAmount || 0);
+        const rawDiscount = promoInv?.discount !== undefined && promoInv?.discount !== null
+            ? Math.abs(Number(promoInv.discount))
+            : Math.max(0, Number((safeOrig + taxSum - postAmount).toFixed(2)));
+        const discountAmount = Number((Number.isFinite(rawDiscount) ? rawDiscount : 0).toFixed(2));
+        const finalAmount = Number(Math.max(0, Number.isFinite(postAmount) ? postAmount : (safeOrig + taxSum - discountAmount)).toFixed(2));
+
+        const rawType = String(promoDef.discount_type || '').toLowerCase();
+        const discountType = rawType.includes('percent') ? 'percentage' : 'fixed';
+        const discountValue = Number(promoDef.discount ?? discountAmount);
+        const resolvedCode = String(promoInst?.code || trimmed).trim();
+        const resolvedTitle = String(promoDef.name || promoInst?.name || resolvedCode).trim();
+        const resolvedCurrency = String(promoInv?.currency || currency || 'USD').toUpperCase();
+
+        return {
+            attempted: true,
+            valid: true,
+            source: 'simplybook_public_v2',
+            couponApplied: true,
+            couponCode: resolvedCode,
+            couponTitle: resolvedTitle,
+            discountType,
+            discountValue: Number.isFinite(discountValue) ? discountValue : discountAmount,
+            originalPrice: Number(safeOrig.toFixed(2)),
+            taxAmount: Number(taxSum.toFixed(2)),
+            discountAmount,
+            finalAmount,
+            finalPrice: finalAmount,
+            currency: resolvedCurrency,
+            raw: promoInst || promoInv
+        };
+    } catch (err) {
+        const status = err?.response?.status;
+        if (status === 401) {
+            return {
+                attempted: true,
+                valid: false,
+                code: 'CLIENT_AUTH_REQUIRED',
+                requireClientAuth: true,
+                error: 'Please sign in again to validate your promo code.'
+            };
+        }
+        return {
+            attempted: true,
+            valid: false,
+            error: extractV2PromoError(err, 'Unable to validate promo code right now.')
+        };
+    } finally {
+        // ALWAYS clean up draft promo, draft line, and any temporary preview booking immediately!
+        if (invoiceId && appliedPromoInstanceId) {
+            await axios.delete(
+                `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}/instance-id/${encodeURIComponent(appliedPromoInstanceId)}`,
+                { headers: makeHeaders(activeToken), timeout: 8000 }
+            ).catch(() => {});
+        }
+        let lineDeleted = false;
+        if (invoiceId && lineId) {
+            try {
+                await axios.delete(
+                    `${SIMPLYBOOK_REST_V2_URL}/public/invoice/line/id/${encodeURIComponent(invoiceId)}`,
+                    { headers: makeHeaders(activeToken), params: { invoice_line_id: Number(lineId) || lineId }, timeout: 8000 }
+                );
+                lineDeleted = true;
+            } catch {}
+        }
+        if (previewBookingId && !lineDeleted) {
+            await axios.delete(
+                `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(previewBookingId)}`,
+                { headers: makeHeaders(activeToken), params: { reason: 'Promo code preview cleanup' }, timeout: 8000 }
+            ).catch(() => {});
+        }
+    }
+}
+
 /**
  * Validates a coupon strictly and exclusively through SimplyBook APIs.
- * No connector-managed coupon fallback — SimplyBook is the single source of truth.
+ * Prefers SimplyBook Public REST API v2 (`POST /public/invoice/promotion/id/{id}`) which
+ * supports SimplyBook's modern Coupons & Gift Cards custom feature natively, with legacy
+ * JSON-RPC fallback for older accounts. No connector-managed coupons.
  */
 async function resolveAndValidateCoupon(storeConfig, callSimplyBookRpc, {
     code,
     targetType = 'consultation',
     serviceId = null,
+    providerId = null,
     packageId = null,
+    startDate = null,
     startDateTime = null,
     count = 1,
     clientData = null,
+    clientPublicV2Token = null,
+    additionalFields = {},
+    intakeFields = [],
     basePrice = 0,
     taxAmount = 0,
     currency = 'USD',
@@ -286,8 +563,42 @@ async function resolveAndValidateCoupon(storeConfig, callSimplyBookRpc, {
         return { valid: false, error: 'Missing promo code', ...(diagnostics ? { trace: [] } : {}) };
     }
 
+    // 1. Primary: Native SimplyBook Public REST API v2 Coupons & Gift Cards validation
+    if (clientPublicV2Token) {
+        const v2Result = await validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token, {
+            code: trimmed,
+            targetType,
+            packageId,
+            startDate,
+            serviceId,
+            providerId,
+            startDateTime,
+            count,
+            additionalFields,
+            intakeFields,
+            basePrice,
+            taxAmount,
+            currency
+        });
+        if (v2Result.attempted) {
+            return v2Result;
+        }
+    }
+
+    // 2. Fallback: Legacy SimplyBook Public JSON-RPC promo lookup (for accounts using legacy promo plugin)
     const sbLookup = await lookupSimplyBookPublicPromo(storeConfig, callSimplyBookRpc, trimmed, { diagnostics });
     if (!sbLookup.promo) {
+        // When Smart Widget / Public REST v2 is configured, modern SimplyBook Coupons & Gift Cards
+        // require a signed-in client session to evaluate rules against a SimplyBook draft invoice.
+        if (!clientPublicV2Token && storeConfig?.simplybookWidgetApiKey) {
+            return {
+                valid: false,
+                code: 'CLIENT_AUTH_REQUIRED',
+                requireClientAuth: true,
+                error: 'Please sign in to apply and validate your promo code.',
+                ...(diagnostics ? { trace: sbLookup.trace } : {})
+            };
+        }
         return {
             valid: false,
             error: 'Invalid promo code',
@@ -360,6 +671,7 @@ async function resolveAndValidateCoupon(storeConfig, callSimplyBookRpc, {
 
 module.exports = {
     lookupSimplyBookPublicPromo,
+    validateCouponViaPublicV2Invoice,
     evaluateNormalizedCoupon,
     resolveAndValidateCoupon,
     clearCouponMethodCache

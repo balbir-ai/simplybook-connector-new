@@ -1271,7 +1271,12 @@ async function probeSimplyBookAdminCapabilities(storeConfig) {
     };
 }
 
-async function validatePackageCoupon(storeConfig, callSimplyBookRpc, { code, packageObj }) {
+async function validatePackageCoupon(storeConfig, callSimplyBookRpc, {
+    code,
+    packageObj,
+    startDate = null,
+    clientPublicV2Token = null
+}) {
     const trimmed = String(code || '').trim();
     if (!trimmed) return { valid: false, error: 'Missing coupon code.' };
 
@@ -1279,6 +1284,8 @@ async function validatePackageCoupon(storeConfig, callSimplyBookRpc, { code, pac
         code: trimmed,
         targetType: 'package',
         packageId: packageObj?.id ? String(packageObj.id) : null,
+        startDate,
+        clientPublicV2Token,
         basePrice: Number(packageObj?._price ?? 0),
         taxAmount: Number(packageObj?._taxAmount ?? 0),
         currency: packageObj?._currency || storeConfig?.currency || 'USD'

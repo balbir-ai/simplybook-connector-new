@@ -711,7 +711,7 @@ function parsePayPalCustomId(customId) {
     }
 }
 
-async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailability = true } = {}) {
+async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailability = true, clientSession = null } = {}) {
     const eventId = body?.eventId !== undefined && body?.eventId !== null ? String(body.eventId).trim() : '';
     const unitId = body?.unitId !== undefined && body?.unitId !== null ? String(body.unitId).trim() : '';
     const date = typeof body?.date === 'string' ? body.date.trim() : '';
@@ -789,45 +789,6 @@ async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailabi
         throw err;
     }
 
-    const originalPrice = Number((pricing.price * count).toFixed(2));
-    let discountAmount = 0;
-    let finalPrice = originalPrice;
-    let promoDetails = null;
-
-    if (couponCode) {
-        const startDateTime = `${date} ${time.length === 5 ? `${time}:00` : time}`;
-        const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
-            code: couponCode,
-            targetType: 'consultation',
-            serviceId: eventId,
-            startDateTime,
-            count,
-            clientData: {
-                name: String(clientData.name).trim(),
-                email: String(clientData.email).trim(),
-                phone: clientData.phone ? String(clientData.phone).trim() : ''
-            },
-            basePrice: originalPrice,
-            currency: pricing.currency
-        });
-        if (!evaluation.valid) {
-            const err = new Error(evaluation.error || 'Invalid promo code');
-            err.statusCode = 422;
-            err.code = 'INVALID_COUPON';
-            throw err;
-        }
-        discountAmount = evaluation.discountAmount;
-        finalPrice = evaluation.finalPrice;
-        promoDetails = {
-            code: evaluation.couponCode || couponCode,
-            title: evaluation.couponTitle || evaluation.couponCode || couponCode,
-            source: 'simplybook',
-            discountType: evaluation.discountType,
-            discountValue: evaluation.discountValue,
-            discountAmount
-        };
-    }
-
     const resolvedAdditionalFields = resolveDynamicAdditionalFields(
         body?.additionalFields,
         intakeFields,
@@ -847,6 +808,50 @@ async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailabi
         err.statusCode = 400;
         err.code = 'INVALID_INTAKE_FIELDS';
         throw err;
+    }
+
+    const originalPrice = Number((pricing.price * count).toFixed(2));
+    let discountAmount = 0;
+    let finalPrice = originalPrice;
+    let promoDetails = null;
+
+    if (couponCode) {
+        const startDateTime = `${date} ${time.length === 5 ? `${time}:00` : time}`;
+        const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
+            code: couponCode,
+            targetType: 'consultation',
+            serviceId: eventId,
+            providerId: unitId,
+            startDateTime,
+            count,
+            clientData: {
+                name: String(clientData.name).trim(),
+                email: String(clientData.email).trim(),
+                phone: clientData.phone ? String(clientData.phone).trim() : ''
+            },
+            clientPublicV2Token: clientSession?.publicV2Token || null,
+            additionalFields: resolvedAdditionalFields,
+            intakeFields,
+            basePrice: originalPrice,
+            currency: pricing.currency
+        });
+        if (!evaluation.valid) {
+            const err = new Error(evaluation.error || 'Invalid promo code');
+            err.statusCode = evaluation.requireClientAuth ? 401 : 422;
+            err.code = evaluation.code || 'INVALID_COUPON';
+            if (evaluation.requireClientAuth) err.requireClientAuth = true;
+            throw err;
+        }
+        discountAmount = evaluation.discountAmount;
+        finalPrice = evaluation.finalPrice;
+        promoDetails = {
+            code: evaluation.couponCode || couponCode,
+            title: evaluation.couponTitle || evaluation.couponCode || couponCode,
+            source: evaluation.source || 'simplybook',
+            discountType: evaluation.discountType,
+            discountValue: evaluation.discountValue,
+            discountAmount
+        };
     }
 
     // Final live slot availability validation right before booking
@@ -1060,8 +1065,10 @@ router.get('/company-info', async (req, res) => {
 router.post('/preview-booking', async (req, res) => {
     try {
         const { shop, storeConfig } = await resolveStoreContext(req);
+        const clientSession = readClientSession(req, shop);
         const prepared = await prepareAndValidateBooking(storeConfig, req.body, {
-            verifySlotAvailability: true
+            verifySlotAvailability: true,
+            clientSession
         });
         const providers = getPaymentProvidersStatus(storeConfig);
         return res.json(buildDryRunPayload(shop, prepared, providers));
@@ -1086,7 +1093,8 @@ router.post('/book', async (req, res) => {
 
         // 1. Validate everything including final live slot availability
         const prepared = await prepareAndValidateBooking(storeConfig, req.body, {
-            verifySlotAvailability: true
+            verifySlotAvailability: true,
+            clientSession
         });
         const simplyBookClientData = buildSimplyBookAuthorizedClientData(
             storeConfig,
@@ -2341,13 +2349,16 @@ router.post('/client/logout', async (_req, res) => {
     return res.json({ success: true, authenticated: false });
 });
 
-router.get('/validate-promo', async (req, res) => {
+async function handleValidatePromo(req, res) {
     res.set('Cache-Control', 'no-store');
     try {
-        const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-        const serviceId = req.query.serviceId || req.query.eventId || null;
-        const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
-        const time = typeof req.query.time === 'string' ? req.query.time.trim() : '';
+        const src = req.method === 'POST' && req.body && typeof req.body === 'object' ? req.body : req.query;
+        const code = typeof src.code === 'string' ? src.code.trim() : '';
+        const serviceId = src.serviceId || src.eventId || null;
+        const providerId = src.unitId || src.providerId || null;
+        const date = typeof src.date === 'string' ? src.date.trim() : '';
+        const time = typeof src.time === 'string' ? src.time.trim() : '';
+        const rawAdditionalFields = src.additionalFields || null;
         if (!code) {
             return res.status(400).json({ success: false, error: 'Missing promo code' });
         }
@@ -2357,36 +2368,60 @@ router.get('/validate-promo', async (req, res) => {
 
         let basePrice = 0;
         let currency = storeConfig.currency || 'EUR';
+        let intakeFields = [];
         if (serviceId) {
-            const allServices = await callSimplyBook(storeConfig, 'getEventList');
-            const selectedService = allServices[serviceId] ||
-                Object.values(allServices).find((s) => String(s?.id) === String(serviceId));
-            if (selectedService) {
-                const pricing = getAuthoritativeServicePricing(selectedService, storeConfig);
-                if (!pricing.hasValidPrice) {
-                    return res.status(422).json({
-                        success: false,
-                        error: 'Selected service does not have a valid price configured.'
-                    });
+            const [servicesRes, intakeRes] = await Promise.allSettled([
+                callSimplyBook(storeConfig, 'getEventList'),
+                callSimplyBook(storeConfig, 'getAdditionalFields', [serviceId], true)
+            ]);
+            if (servicesRes.status === 'fulfilled' && servicesRes.value) {
+                const allServices = servicesRes.value;
+                const selectedService = allServices[serviceId] ||
+                    Object.values(allServices).find((s) => String(s?.id) === String(serviceId));
+                if (selectedService) {
+                    const pricing = getAuthoritativeServicePricing(selectedService, storeConfig);
+                    if (!pricing.hasValidPrice) {
+                        return res.status(422).json({
+                            success: false,
+                            error: 'Selected service does not have a valid price configured.'
+                        });
+                    }
+                    basePrice = pricing.price;
+                    currency = pricing.currency;
                 }
-                basePrice = pricing.price;
-                currency = pricing.currency;
+            }
+            if (intakeRes.status === 'fulfilled' && intakeRes.value) {
+                const raw = intakeRes.value;
+                intakeFields = Array.isArray(raw) ? raw : Object.values(raw);
             }
         }
+
+        const resolvedAdditionalFields = rawAdditionalFields
+            ? resolveDynamicAdditionalFields(rawAdditionalFields, intakeFields, storeConfig.simplybookCountryFieldHash, '')
+            : {};
 
         const startDateTime = date && time ? `${date} ${time.length === 5 ? `${time}:00` : time}` : null;
         const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
             code,
             targetType: 'consultation',
             serviceId,
+            providerId,
             startDateTime,
             count: 1,
             clientData: clientSession ? { name: clientSession.name, email: clientSession.email, phone: clientSession.phone } : null,
+            clientPublicV2Token: clientSession?.publicV2Token || null,
+            additionalFields: resolvedAdditionalFields,
+            intakeFields,
             basePrice,
             currency
         });
         if (!evaluation.valid) {
-            return res.json({ success: false, error: evaluation.error });
+            return res.json({
+                success: false,
+                code: evaluation.code || undefined,
+                requireClientAuth: evaluation.requireClientAuth ? true : undefined,
+                error: evaluation.error
+            });
         }
 
         return res.json({
@@ -2395,7 +2430,7 @@ router.get('/validate-promo', async (req, res) => {
             discount: {
                 code: evaluation.couponCode || code,
                 title: evaluation.couponTitle || evaluation.couponCode || code,
-                source: 'simplybook',
+                source: evaluation.source || 'simplybook',
                 discountType: evaluation.discountType,
                 discountValue: evaluation.discountValue,
                 originalPrice: evaluation.originalPrice.toFixed(2),
@@ -2408,7 +2443,10 @@ router.get('/validate-promo', async (req, res) => {
         console.error('Error validating promo code:', error.message);
         res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
-});
+}
+
+router.get('/validate-promo', handleValidatePromo);
+router.post('/validate-promo', handleValidatePromo);
 
 module.exports = {
     bookingRouter: router,

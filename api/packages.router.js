@@ -515,17 +515,22 @@ function createPackagesRouter(rpcDeps) {
         }
     });
 
-    // 2. Dynamic Package Coupon Validation (Directly via SimplyBook — zero connector coupons)
-    proxyRouter.get('/packages/validate-coupon', async (req, res) => {
+    // 2. Dynamic Package Coupon Validation (Directly via SimplyBook Public REST API v2 — zero connector coupons)
+    async function handleValidatePackageCoupon(req, res) {
         res.set('Cache-Control', 'no-store');
         try {
-            const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-            const packageId = String(req.query.packageId || '').trim();
+            const src = req.method === 'POST' && req.body && typeof req.body === 'object' ? req.body : req.query;
+            const code = typeof src.code === 'string' ? src.code.trim() : '';
+            const packageId = String(src.packageId || '').trim();
+            const startDate = typeof src.startDate === 'string' && ISO_DATE_RE.test(src.startDate.trim())
+                ? src.startDate.trim()
+                : null;
             if (!code || !packageId) {
                 return res.status(400).json({ success: false, error: 'Missing coupon code or packageId.' });
             }
 
-            const { storeConfig } = await resolveStoreContext(req);
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
             const packages = await fetchPackagesWithServiceDurations(storeConfig);
             const pkg = packages.find((p) => String(p.id) === packageId);
             if (!pkg) {
@@ -535,9 +540,19 @@ function createPackagesRouter(rpcDeps) {
                 return res.status(422).json({ success: false, error: 'Selected package does not have a valid price configured.' });
             }
 
-            const evaluation = await validatePackageCoupon(storeConfig, callSimplyBook, { code, packageObj: pkg });
+            const evaluation = await validatePackageCoupon(storeConfig, callSimplyBook, {
+                code,
+                packageObj: pkg,
+                startDate,
+                clientPublicV2Token: clientSession?.publicV2Token || null
+            });
             if (!evaluation.valid) {
-                return res.json({ success: false, error: evaluation.error });
+                return res.json({
+                    success: false,
+                    code: evaluation.code || undefined,
+                    requireClientAuth: evaluation.requireClientAuth ? true : undefined,
+                    error: evaluation.error
+                });
             }
 
             return res.json({
@@ -558,7 +573,10 @@ function createPackagesRouter(rpcDeps) {
         } catch (error) {
             return res.status(error.statusCode || 500).json({ success: false, error: error.message });
         }
-    });
+    }
+
+    proxyRouter.get('/packages/validate-coupon', handleValidatePackageCoupon);
+    proxyRouter.post('/packages/validate-coupon', handleValidatePackageCoupon);
 
     function validateNativeV2ClientSession(clientSession, actionLabel = 'purchase a package') {
         if (!clientSession?.clientId) {

@@ -219,33 +219,43 @@
     font-weight: 600;
   }
   #sb-pkg-{{ sid }} .sbp-info-btn {
-    background: transparent;
-    border: none;
+    background: #f5efe7;
+    border: 1px solid #e5d8c8;
     width: 32px;
     height: 32px;
     padding: 0;
     margin: 0;
-    min-width: 0;
-    min-height: 0;
+    min-width: 32px;
+    min-height: 32px;
     border-radius: 50%;
     color: var(--sbp-text-primary, #423430);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.2s ease;
+    transition: background 0.2s ease, border-color 0.2s ease;
+    flex-shrink: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-info-btn svg {
+    width: 18px;
+    height: 18px;
+    display: block;
     flex-shrink: 0;
   }
   #sb-pkg-{{ sid }} .sbp-info-btn:hover {
-    background: rgba(66, 52, 48, 0.08);
+    background: #eadfce;
+    border-color: #c9ae8c;
   }
 
   #sb-pkg-{{ sid }} .sbp-included-wrap {
     margin-bottom: 14px;
-    padding: 10px 12px;
+    padding: 12px 14px;
     background: #ffffff;
     border: 1px solid #ebe4dc;
     border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
   #sb-pkg-{{ sid }} .sbp-included-title {
     font-size: 11.5px;
@@ -253,7 +263,7 @@
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: #8c7a6b;
-    margin: 0 0 6px;
+    margin: 0;
   }
   #sb-pkg-{{ sid }} .sbp-included-list {
     list-style: none;
@@ -261,7 +271,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
   #sb-pkg-{{ sid }} .sbp-included-item {
     display: flex;
@@ -280,6 +290,51 @@
     border-radius: 999px;
     white-space: nowrap;
   }
+  #sb-pkg-{{ sid }} .sbp-highlights-list {
+    list-style: none;
+    margin: 2px 0 0;
+    padding: 8px 0 0;
+    border-top: 1px dashed #ebe4dc;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  #sb-pkg-{{ sid }} .sbp-highlight-item {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: #5f4f47;
+  }
+  #sb-pkg-{{ sid }} .sbp-highlight-label {
+    font-weight: 600;
+    color: #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-highlight-val {
+    text-align: right;
+    color: #7d6b61;
+  }
+  #sb-pkg-{{ sid }} .sbp-details-link {
+    align-self: flex-start;
+    margin-top: 2px;
+    padding: 0;
+    background: none;
+    border: none;
+    color: var(--sbp-badge-bg, #8b5e34);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  #sb-pkg-{{ sid }} .sbp-details-link:hover {
+    color: var(--sbp-text-primary, #423430);
+  }
 
   #sb-pkg-{{ sid }} .sbp-snippet {
     font-size: 13.5px;
@@ -294,21 +349,44 @@
 
   #sb-pkg-{{ sid }} .sbp-start-row {
     display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    background: #ffffff;
+    border: 1px solid #ebe4dc;
+    border-radius: 12px;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-top {
+    display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 14px;
-    font-size: 13px;
-    color: #6f5f56;
+    flex-wrap: wrap;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-row label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #423430;
+    margin: 0;
   }
   #sb-pkg-{{ sid }} .sbp-start-input {
     padding: 6px 10px;
     border: 1px solid #d9cbb9;
     border-radius: 8px;
-    background: #ffffff;
+    background: #fdfbf8;
     color: var(--sbp-text-primary, #423430);
     font-size: 13px;
     font-family: inherit;
+    min-width: 148px;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-input:focus {
+    outline: none;
+    border-color: #b68448;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-range {
+    font-size: 12px;
+    color: #7d6b61;
   }
 
   #sb-pkg-{{ sid }} .sbp-card-footer {
@@ -486,32 +564,64 @@
   }
   #sb-pkg-{{ sid }} .sbp-popup-body table {
     width: 100%;
-    border-collapse: collapse;
-    margin: 10px 0 14px;
+    border-collapse: separate;
+    border-spacing: 0;
+    margin: 8px 0 16px;
+    border: 1px solid #e6d8c7;
+    border-radius: 12px;
+    overflow: hidden;
     font-size: 14px;
+    background: #ffffff;
   }
-  #sb-pkg-{{ sid }} .sbp-popup-body th,
-  #sb-pkg-{{ sid }} .sbp-popup-body td {
-    padding: 9px 10px;
-    border-bottom: 1px solid #ece3d8;
+  #sb-pkg-{{ sid }} .sbp-popup-body thead th {
+    background: #423430;
+    color: #ffffff;
+    font-weight: 600;
     text-align: left;
+    padding: 12px 16px;
+    border-bottom: 1px solid #423430;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body tbody tr:nth-child(even) {
+    background: #faf6f0;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body tbody th {
+    text-align: left;
+    font-weight: 600;
+    color: #423430;
+    padding: 11px 16px;
+    border-bottom: 1px solid #ece3d8;
+    width: 46%;
     vertical-align: top;
   }
-  #sb-pkg-{{ sid }} .sbp-popup-body th {
+  #sb-pkg-{{ sid }} .sbp-popup-body tbody td {
+    text-align: left;
+    color: #5f4f47;
+    padding: 11px 16px;
+    border-bottom: 1px solid #ece3d8;
+    vertical-align: top;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-body tbody tr:last-child th,
+  #sb-pkg-{{ sid }} .sbp-popup-body tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  #sb-pkg-{{ sid }} .sbp-popup-section-label {
+    font-size: 12px;
     font-weight: 700;
-    color: #423430;
-    background: #faf5ee;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #8b5e34;
+    margin: 14px 0 6px;
   }
   #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar { width: 5px; }
   #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar-thumb { background: #B68448; border-radius: 10px; }
   #sb-pkg-{{ sid }} .sbp-popup-body::-webkit-scrollbar-track { background: #EDE5DB; border-radius: 10px; }
   #sb-pkg-{{ sid }} .sbp-popup-footer {
-    flex-shrink: 0;
-    padding-top: 16px;
-    margin-top: 16px;
-    border-top: 1px solid #eee5da;
-    display: flex;
-    justify-content: flex-end;
+    display: none !important;
   }
 
   @media (max-width: 1024px) {
@@ -526,7 +636,13 @@
     #sb-pkg-{{ sid }} .sbp-slider-nav { display: none !important; }
     #sb-pkg-{{ sid }} .sbp-track.is-centered { justify-content: flex-start; }
     #sb-pkg-{{ sid }} .sbp-card { flex: 0 0 88%; min-width: 270px; max-width: none; }
-    #sb-pkg-{{ sid }} .sbp-info-popup { padding: 20px; border-radius: 14px; }
+    #sb-pkg-{{ sid }} .sbp-info-popup { padding: 18px; border-radius: 14px; }
+    #sb-pkg-{{ sid }} .sbp-popup-body thead th,
+    #sb-pkg-{{ sid }} .sbp-popup-body tbody th,
+    #sb-pkg-{{ sid }} .sbp-popup-body tbody td { padding: 9px 10px; font-size: 13px; }
+    #sb-pkg-{{ sid }} .sbp-start-input { width: 100%; min-width: 0; }
+    #sb-pkg-{{ sid }} .sbp-highlight-item { flex-direction: column; gap: 2px; }
+    #sb-pkg-{{ sid }} .sbp-highlight-val { text-align: left; }
   }
 
   /* Package Checkout Modal (MAPI Cream/Gold Theme + Side-by-Side Stripe/PayPal Cards) */
@@ -1447,9 +1563,28 @@
     if (!code) { coState.appliedCoupon = null; coCouponMsg.hidden = true; renderCheckoutModal(); return; }
     coApplyBtn.disabled = true;
     try {
-      const qs = new URLSearchParams({ code, packageId: String(coState.pkg.id) });
-      const res = await fetch(`${proxyBase}/packages/validate-coupon?${qs.toString()}`, { cache: 'no-store', headers: { Accept: 'application/json' } });
+      const activeTok = getActiveClientToken();
+      const res = await fetch(`${proxyBase}/packages/validate-coupon`, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          code,
+          packageId: String(coState.pkg.id),
+          startDate: coState.startDate || defaultStartDate,
+          ...(activeTok ? { clientSessionToken: activeTok } : {})
+        })
+      });
       const json = await parseJsonSafely(res);
+      if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth)) {
+        pkgAuth.pendingPromoApply = true;
+        coCouponMsg.style.color = '#7d6b61';
+        coCouponMsg.textContent = json.error || 'Please sign in to apply your coupon code.';
+        coCouponMsg.hidden = false;
+        openPkgAuthModal(false);
+        return;
+      }
       if (!res.ok || !json || !json.success || !json.discount) {
         coState.appliedCoupon = null;
         coCouponMsg.style.color = '#9e2412';
@@ -1522,6 +1657,13 @@
       return;
     }
     closePkgAuthModal();
+    if (pkgAuth.pendingPromoApply) {
+      pkgAuth.pendingPromoApply = false;
+      if (coApplyBtn && coCoupon && coCoupon.value.trim()) {
+        coApplyBtn.click();
+      }
+      return;
+    }
     if (shouldContinue) {
       await executePackageCheckout({ retriedAfterAuth: true });
     }
@@ -1675,30 +1817,102 @@
     await executePackageCheckout();
   });
 
+  function extractPackageFeatureRows(descriptionHtml) {
+    if (!descriptionHtml) return [];
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(String(descriptionHtml), 'text/html');
+      const rows = [];
+      const trs = doc.querySelectorAll('tbody tr, table tr');
+      trs.forEach((tr) => {
+        if (tr.closest('thead')) return;
+        const th = tr.querySelector('th');
+        const td = tr.querySelector('td');
+        const cells = tr.querySelectorAll('th, td');
+        const label = (th ? th.textContent : (cells[0] ? cells[0].textContent : '')).replace(/\s+/g, ' ').trim();
+        const val = (td ? td.textContent : (cells[1] ? cells[1].textContent : '')).replace(/\s+/g, ' ').trim();
+        if (!label || !val) return;
+        if (/^price$/i.test(label) || /^what'?s included$/i.test(label)) return;
+        if (/^[-—–]+$/.test(val)) return;
+        rows.push({ label, value: val });
+      });
+      if (rows.length) return rows;
+
+      const lis = doc.querySelectorAll('li');
+      lis.forEach((li) => {
+        const text = (li.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) rows.push({ label: text, value: '' });
+      });
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+
   function openPopup(pkg, selectedDate) {
+    const startIso = (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) ? selectedDate : defaultStartDate;
+    const expiryIso = calcExpiryIso(startIso, pkg.duration, pkg.durationType);
     popupTitleEl.textContent = pkg.name || 'Package Details';
     const metaParts = [];
     if (pkg._validity) metaParts.push(`<span>Validity: <strong>${escapeHtml(pkg._validity)}</strong></span>`);
+    if (startIso && expiryIso) metaParts.push(`<span>Period: <strong>${escapeHtml(formatDisplayDate(startIso))} – ${escapeHtml(formatDisplayDate(expiryIso))}</strong></span>`);
     metaParts.push(`<strong>${escapeHtml(formatPrice(pkg._price, pkg._currency, pkg._hasValidPrice))}</strong>`);
-    if (Array.isArray(pkg._includedServices) && pkg._includedServices.length) {
-      const svcText = pkg._includedServices.map((s) => `${s.name} × ${s.qty}`).join(', ');
-      metaParts.push(`<span>Includes: ${escapeHtml(svcText)}</span>`);
-    }
     popupMetaEl.innerHTML = metaParts.join(' &bull; ');
 
-    const html = sanitizeHtml(pkg.description || '');
-    popupBodyEl.innerHTML = html || '<p>Full program details are provided during checkout.</p>';
+    const featureRows = extractPackageFeatureRows(pkg.description);
+    const includedSvcs = Array.isArray(pkg._includedServices) ? pkg._includedServices : [];
+    const includedProds = Array.isArray(pkg._includedProducts) ? pkg._includedProducts : [];
 
-    popupFooterEl.innerHTML = pkg._bookable !== false
-      ? `<button type="button" class="sbp-book-btn" style="flex:0 0 auto;min-width:210px;" data-sbp-popup-buy>
-          <span>${escapeHtml(labels.book)}</span>
-          <span class="sbp-book-btn-icon" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
-          </span>
-        </button>`
-      : '';
-    const popBuy = popupFooterEl.querySelector('[data-sbp-popup-buy]');
-    if (popBuy) popBuy.addEventListener('click', () => openCheckoutModal(pkg, selectedDate));
+    const tableRows = [
+      { label: 'Program', value: pkg.name || 'Package' },
+      { label: 'Price', value: formatPrice(pkg._price, pkg._currency, pkg._hasValidPrice) },
+      ...(pkg._validity ? [{ label: 'Duration / Validity', value: startIso && expiryIso ? `${pkg._validity} (${formatDisplayDate(startIso)} – ${formatDisplayDate(expiryIso)})` : pkg._validity }] : [])
+    ];
+
+    if (includedSvcs.length) {
+      includedSvcs.forEach((s) => {
+        const durText = s.duration ? ` (${s.duration} min)` : '';
+        tableRows.push({
+          label: `${s.name}${durText}`,
+          value: `${s.qty} session${Number(s.qty) === 1 ? '' : 's'} included`
+        });
+      });
+    }
+    if (includedProds.length) {
+      includedProds.forEach((p) => {
+        tableRows.push({ label: p.name, value: `Qty ${p.qty}` });
+      });
+    }
+
+    const existingLabels = new Set(tableRows.map((r) => r.label.toLowerCase()));
+    featureRows.forEach((fr) => {
+      if (!existingLabels.has(fr.label.toLowerCase())) {
+        tableRows.push({ label: fr.label, value: fr.value || 'Included' });
+      }
+    });
+
+    const formattedTableHtml = `
+      <div class="sbp-popup-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Feature / Inclusion</th>
+              <th>${escapeHtml(pkg.name || 'Details')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRows.map((r) => `<tr><th>${escapeHtml(r.label)}</th><td>${escapeHtml(r.value)}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+
+    const cleanDesc = sanitizeHtml(pkg.description || '');
+    const hasRichNonTableText = cleanDesc && !/<table[\s>]/i.test(cleanDesc);
+    popupBodyEl.innerHTML = formattedTableHtml + (hasRichNonTableText ? `<div class="sbp-popup-section-label">Additional Information</div><div>${cleanDesc}</div>` : '');
+
+    // Keep "Book Now" strictly on the package card (no Book Now button inside details popup)
+    popupFooterEl.innerHTML = '';
+    popupFooterEl.hidden = true;
 
     popupEl.classList.add('active');
     document.body.style.overflow = 'hidden';
@@ -1775,19 +1989,33 @@
              <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
            </div>`;
 
-      const includedHtml = showIncluded && included.length
+      const featureRows = extractPackageFeatureRows(pkg.description);
+      const cardHighlights = featureRows
+        .filter((fr) => !/initial.*consultation|follow[- ]?up/i.test(fr.label))
+        .slice(0, 4);
+      const hasDetails = Boolean(pkg.description || included.length);
+
+      const includedHtml = showIncluded && (included.length || cardHighlights.length)
         ? `<div class="sbp-included-wrap">
              <div class="sbp-included-title">${escapeHtml(labels.included)}</div>
-             <ul class="sbp-included-list">
-               ${included.map((s) => `<li class="sbp-included-item"><span>${escapeHtml(s.name)}</span><span class="sbp-included-qty">&times; ${escapeHtml(s.qty)}</span></li>`).join('')}
-             </ul>
+             ${included.length ? `<ul class="sbp-included-list">
+               ${included.map((s) => `<li class="sbp-included-item"><span>${escapeHtml(s.name)}${s.duration ? ` <small style="color:#8c7a6b;">(${escapeHtml(String(s.duration))} min)</small>` : ''}</span><span class="sbp-included-qty">&times; ${escapeHtml(s.qty)}</span></li>`).join('')}
+             </ul>` : ''}
+             ${cardHighlights.length ? `<ul class="sbp-highlights-list">
+               ${cardHighlights.map((h) => `<li class="sbp-highlight-item"><span class="sbp-highlight-label">${escapeHtml(h.label)}</span>${h.value ? `<span class="sbp-highlight-val">${escapeHtml(h.value)}</span>` : ''}</li>`).join('')}
+             </ul>` : ''}
+             ${hasDetails ? `<button type="button" class="sbp-details-link" data-sbp-info="${idx}">View Full Details</button>` : ''}
            </div>`
-        : (plainDesc ? `<p class="sbp-snippet">${escapeHtml(plainDesc)}</p>` : '');
+        : (plainDesc ? `<p class="sbp-snippet">${escapeHtml(plainDesc)}</p>${hasDetails ? `<button type="button" class="sbp-details-link" style="margin-bottom:12px;" data-sbp-info="${idx}">View Full Details</button>` : ''}` : '');
 
+      const initExpiry = calcExpiryIso(defaultStartDate, pkg.duration, pkg.durationType);
       const startPickerHtml = showStartDate && pkg._itemType !== 'service'
         ? `<div class="sbp-start-row">
-             <label for="sbp-date-{{ sid }}-${idx}">${escapeHtml(labels.startsFrom)}</label>
-             <input id="sbp-date-{{ sid }}-${idx}" type="date" class="sbp-start-input" value="${escapeHtml(defaultStartDate)}" min="${escapeHtml(defaultStartDate)}" data-sbp-start-idx="${idx}" />
+             <div class="sbp-start-top">
+               <label for="sbp-date-{{ sid }}-${idx}">${escapeHtml(labels.startsFrom)}</label>
+               <input id="sbp-date-{{ sid }}-${idx}" type="date" class="sbp-start-input" value="${escapeHtml(defaultStartDate)}" min="${escapeHtml(defaultStartDate)}" data-sbp-start-idx="${idx}" />
+             </div>
+             ${defaultStartDate && initExpiry ? `<div class="sbp-start-range" data-sbp-range-idx="${idx}">Valid: ${escapeHtml(formatDisplayDate(defaultStartDate))} – ${escapeHtml(formatDisplayDate(initExpiry))}</div>` : ''}
            </div>`
         : '';
 
@@ -1804,9 +2032,13 @@
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
                 <span>${escapeHtml(pkg._validity || labels.badge)}</span>
               </div>
-              ${pkg.description ? `
-                <button type="button" class="sbp-info-btn" aria-label="View details for ${escapeHtml(pkg.name)}" data-sbp-info="${idx}">
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+              ${hasDetails ? `
+                <button type="button" class="sbp-info-btn" title="View full package details" aria-label="View full details for ${escapeHtml(pkg.name)}" data-sbp-info="${idx}">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9.5"></circle>
+                    <path d="M12 11v5"></path>
+                    <circle cx="12" cy="7.5" r="1.15" fill="currentColor" stroke="none"></circle>
+                  </svg>
                 </button>
               ` : ''}
             </div>
@@ -1833,11 +2065,27 @@
         </article>`;
     }).join('');
 
+    trackEl.querySelectorAll('[data-sbp-start-idx]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const idx = Number(inp.getAttribute('data-sbp-start-idx'));
+        const pkg = packagesList[idx];
+        const rangeEl = trackEl.querySelector(`[data-sbp-range-idx="${idx}"]`);
+        if (pkg && rangeEl && /^\d{4}-\d{2}-\d{2}$/.test(inp.value)) {
+          if (inp.value < defaultStartDate) inp.value = defaultStartDate;
+          const exp = calcExpiryIso(inp.value, pkg.duration, pkg.durationType);
+          rangeEl.textContent = `Valid: ${formatDisplayDate(inp.value)} – ${formatDisplayDate(exp)}`;
+        }
+      });
+    });
+
     trackEl.querySelectorAll('[data-sbp-cta]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const idx = Number(btn.getAttribute('data-sbp-cta'));
         const dateInp = trackEl.querySelector(`[data-sbp-start-idx="${idx}"]`);
-        if (packagesList[idx]) openCheckoutModal(packagesList[idx], dateInp ? dateInp.value : defaultStartDate);
+        const chosenDate = dateInp && /^\d{4}-\d{2}-\d{2}$/.test(dateInp.value) && dateInp.value >= defaultStartDate
+          ? dateInp.value
+          : defaultStartDate;
+        if (packagesList[idx]) openCheckoutModal(packagesList[idx], chosenDate);
       });
     });
 
@@ -1845,7 +2093,10 @@
       btn.addEventListener('click', () => {
         const idx = Number(btn.getAttribute('data-sbp-info'));
         const dateInp = trackEl.querySelector(`[data-sbp-start-idx="${idx}"]`);
-        if (packagesList[idx]) openPopup(packagesList[idx], dateInp ? dateInp.value : defaultStartDate);
+        const chosenDate = dateInp && /^\d{4}-\d{2}-\d{2}$/.test(dateInp.value) && dateInp.value >= defaultStartDate
+          ? dateInp.value
+          : defaultStartDate;
+        if (packagesList[idx]) openPopup(packagesList[idx], chosenDate);
       });
     });
 
@@ -1989,7 +2240,7 @@
       "type": "checkbox",
       "id": "show_start_date",
       "label": "Show start date picker on card",
-      "default": false
+      "default": true
     },
     {
       "type": "image_picker",

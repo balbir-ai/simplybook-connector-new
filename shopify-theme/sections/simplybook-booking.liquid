@@ -1608,7 +1608,8 @@
       client: null,
       token: ''
     },
-    pendingAuthContinue: false
+    pendingAuthContinue: false,
+    pendingPromoApply: false
   };
 
   function getStoredClientToken() {
@@ -2830,11 +2831,31 @@
       }
       promoApplyBtn.disabled = true;
       try {
-        const qs = new URLSearchParams({ code, serviceId: String(state.selectedService.id) });
-        if (state.selectedDate) qs.set('date', state.selectedDate);
-        if (state.selectedTime) qs.set('time', state.selectedTime);
-        const res = await fetch(`${proxyBase}/validate-promo?${qs.toString()}`, { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
+        const activeTok = getActiveClientToken();
+        const res = await fetch(`${proxyBase}/validate-promo`, {
+          method: 'POST',
+          headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: JSON.stringify({
+            code,
+            serviceId: state.selectedService?.id ? String(state.selectedService.id) : null,
+            unitId: state.selectedProvider?.id ? String(state.selectedProvider.id) : null,
+            date: state.selectedDate || '',
+            time: state.selectedTime || '',
+            additionalFields: state.additionalFields || {},
+            ...(activeTok ? { clientSessionToken: activeTok } : {})
+          })
+        });
         const json = await parseJsonSafely(res, 'validate-promo');
+        if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth)) {
+          state.pendingPromoApply = true;
+          promoMsgEl.style.color = '#7d6b61';
+          promoMsgEl.textContent = json.error || 'Please sign in to apply your promo code.';
+          promoMsgEl.hidden = false;
+          openAuthModal(false);
+          return;
+        }
         if (!res.ok || !json || !json.success) {
           state.appliedPromo = null;
           resetIdempotencyKey();
@@ -2992,6 +3013,13 @@
     }
 
     closeAuthModal();
+    if (state.pendingPromoApply) {
+      state.pendingPromoApply = false;
+      if (promoApplyBtn && promoInput && promoInput.value.trim()) {
+        promoApplyBtn.click();
+      }
+      return;
+    }
     if (shouldContinue) {
       await executeBookingPayment({ retriedAfterAuth: true });
     }
