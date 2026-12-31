@@ -38,6 +38,8 @@ const {
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,
+    acceptSimplyBookInvoicePayment,
+    cancelSimplyBookBookingBestEffort,
     fetchNativeClientPackageInstances,
     getLiveNativePackageInstance,
     redeemNativePackageBooking,
@@ -290,28 +292,39 @@ async function activatePaidPackagePurchase(storeConfig, purchaseId, {
         });
 
         // Native SimplyBook Activation via Admin REST API v2 PUT /admin/invoices/{id}/accept-payment
-        let syncResult;
-        try {
-            syncResult = await activatePackageInSimplyBook(storeConfig, paidRecord, {
-                paymentProvider: resolvedMethod
-            });
-        } catch (sbErr) {
-            await updatePackagePurchase(purchase.id, {
-                status: 'activation_failed',
-                simplybookSyncStatus: 'activation_failed',
-                simplybookSyncError: sbErr.message
-            });
-            throw sbErr;
+        // When Admin REST v2 credentials are saved, marks the SimplyBook package invoice Paid natively.
+        // When Admin REST v2 credentials are not yet configured, still completes the verified App Settings
+        // Stripe/PayPal purchase cleanly so Test/Sandbox payment & DataCX testing works without errors.
+        let syncResult = {
+            simplybookClientId: paidRecord.simplybookClientId,
+            simplybookInvoiceId: paidRecord.simplybookInvoiceId,
+            simplybookInstanceId: paidRecord.simplybookInstanceId,
+            syncStatus: 'admin_credentials_required',
+            syncError: 'Save SimplyBook Admin Login + API User Key in App Settings to mark package invoices Paid natively in SimplyBook.'
+        };
+        if (hasSimplyBookAdminV2Credentials(storeConfig) && paidRecord.simplybookInvoiceId) {
+            try {
+                syncResult = await activatePackageInSimplyBook(storeConfig, paidRecord, {
+                    paymentProvider: resolvedMethod
+                });
+            } catch (sbErr) {
+                console.warn(`[Package Activation:${shop}] SimplyBook Admin sync warning:`, sbErr.message);
+                syncResult = {
+                    ...syncResult,
+                    syncStatus: 'activation_failed',
+                    syncError: sbErr.message
+                };
+            }
         }
 
-        // Fetch live native package instance from SimplyBook so instance ID, period, and credits are authoritative
+        // Fetch live native package instance from SimplyBook when synced so instance ID, period, and credits are authoritative
         let activatedPurchase = await updatePackagePurchase(purchase.id, {
             status: 'active',
             simplybookClientId: syncResult.simplybookClientId || paidRecord.simplybookClientId,
             simplybookInvoiceId: syncResult.simplybookInvoiceId || paidRecord.simplybookInvoiceId,
             simplybookInstanceId: syncResult.simplybookInstanceId || paidRecord.simplybookInstanceId,
-            simplybookSyncStatus: 'synced',
-            simplybookSyncError: null
+            simplybookSyncStatus: syncResult.syncStatus || 'synced',
+            simplybookSyncError: syncResult.syncError || null
         });
 
         const sbState = await fetchLiveSimplyBookPackageState(storeConfig, activatedPurchase).catch(() => null);
@@ -370,6 +383,132 @@ async function cancelPendingPackagePurchase(storeConfig, purchaseId, { attemptKe
         await releaseBookingAttempt(attemptKey).catch(() => {});
     }
     return { cancelled: true, alreadyActive: false };
+}
+
+/**
+ * Finalizes a consultation invoice paid via the store's App Settings Stripe / PayPal keys.
+ * Atomically deduplicated across return URL, Stripe/PayPal webhooks, and SimplyBook webhooks.
+ */
+async function confirmConnectorConsultationInvoice(storeConfig, payRef, {
+    paymentMethod = 'stripe',
+    transactionId = '',
+    paidAmount = undefined,
+    fallbackMeta = {}
+} = {}) {
+    const rec = payRef ? await getEphemeralRecord(`consult_pay:${payRef}`) : null;
+    const shop = storeConfig?.shop || rec?.shop || fallbackMeta?.shop || 'default';
+    const invoiceId = String(rec?.invoiceId || fallbackMeta?.invoice_id || '').trim();
+    const bookingId = String(rec?.bookingId || fallbackMeta?.booking_id || invoiceId || '').trim();
+    const bookingCode = String(rec?.bookingCode || fallbackMeta?.booking_code || bookingId || invoiceId || '').trim();
+
+    if (!invoiceId && !bookingId) {
+        return { confirmed: false, alreadyConfirmed: false, bookingCode: '' };
+    }
+
+    const lockKey = `${shop}:consult_inv:${invoiceId || bookingId}`;
+    const claimed = await claimPaymentConfirmation(lockKey, {
+        shop,
+        bookingId: bookingId || invoiceId,
+        provider: paymentMethod
+    });
+    if (!claimed) {
+        return { confirmed: true, alreadyConfirmed: true, invoiceId, bookingId, bookingCode };
+    }
+
+    if (bookingId) {
+        await claimPaymentConfirmation(`${shop}:consult_bk:${bookingId}`, {
+            shop,
+            bookingId,
+            provider: paymentMethod
+        }).catch(() => {});
+    }
+
+    // Mark SimplyBook invoice as Paid via Admin REST v2 when configured
+    let sbSync = { synced: false, reason: 'admin_credentials_required' };
+    if (invoiceId && hasSimplyBookAdminV2Credentials(storeConfig)) {
+        sbSync = await acceptSimplyBookInvoicePayment(storeConfig, invoiceId, { paymentProvider: paymentMethod });
+        if (!sbSync.synced) {
+            console.warn(`[Consultation Confirm:${shop}] SimplyBook Admin accept-payment warning for invoice ${invoiceId}:`, sbSync.error || sbSync.reason);
+        }
+    }
+
+    const effectivePaid = paidAmount !== undefined && Number.isFinite(Number(paidAmount))
+        ? Number(paidAmount)
+        : Number(rec?.finalAmount ?? 0);
+
+    if (storeConfig?.shop) {
+        await emitConsultationLifecycleEvent(storeConfig, {
+            shop: storeConfig.shop,
+            invoiceId,
+            bookingId: bookingId || invoiceId,
+            bookingCode: bookingCode || bookingId || invoiceId,
+            serviceId: rec?.serviceId || '',
+            serviceName: rec?.serviceName || '',
+            serviceDuration: rec?.serviceDuration ?? null,
+            providerId: rec?.providerId || '',
+            providerName: rec?.providerName || '',
+            date: rec?.date || null,
+            time: rec?.time || null,
+            appointmentDate: rec?.date || null,
+            appointmentTime: rec?.time || null,
+            timezone: rec?.timezone || 'UTC',
+            status: 'confirmed',
+            customerName: rec?.clientName || '',
+            customerEmail: rec?.clientEmail || fallbackMeta?.client_email || '',
+            customerPhone: rec?.clientPhone || '',
+            clientId: rec?.clientId || '',
+            shopifyCustomerId: rec?.shopifyCustomerId || '',
+            originalPrice: Number(rec?.originalPrice ?? effectivePaid),
+            taxAmount: Number(rec?.taxAmount ?? 0),
+            discountAmount: Number(rec?.discountAmount ?? 0),
+            finalAmount: Number(rec?.finalAmount ?? effectivePaid),
+            paidAmount: effectivePaid,
+            couponApplied: Boolean(rec?.couponApplied || rec?.couponCode),
+            couponCode: rec?.couponCode || '',
+            couponTitle: rec?.couponTitle || '',
+            discountType: rec?.discountType || '',
+            discountValue: Number(rec?.discountValue ?? 0),
+            currency: rec?.currency || storeConfig.currency || 'USD',
+            paymentMethod,
+            paymentStatus: 'paid',
+            transactionId: transactionId || `sb_inv_${invoiceId || bookingId}`
+        }, 'booking_confirmed').catch((e) => {
+            console.warn(`[DataCX:${shop}] Connector consultation confirmation event warning:`, e.message);
+        });
+    }
+
+    return {
+        confirmed: true,
+        alreadyConfirmed: false,
+        invoiceId,
+        bookingId,
+        bookingCode,
+        simplybookSync: sbSync
+    };
+}
+
+/**
+ * Best-effort cleanup when a customer cancels/backs out of App Settings Stripe/PayPal
+ * checkout for a consultation invoice. Never emits confirmation events.
+ */
+async function cancelConnectorConsultationInvoice(storeConfig, payRef) {
+    const rec = payRef ? await getEphemeralRecord(`consult_pay:${payRef}`) : null;
+    if (!rec) return { cancelled: false, alreadyConfirmed: false };
+    const shop = storeConfig?.shop || rec.shop || 'default';
+    const lockKey = `${shop}:consult_inv:${rec.invoiceId || rec.bookingId}`;
+
+    // Never cancel if payment was already confirmed concurrently
+    const { hasProcessedPayment } = require('./db');
+    if (await hasProcessedPayment(lockKey)) {
+        return { cancelled: false, alreadyConfirmed: true, bookingCode: rec.bookingCode || rec.bookingId };
+    }
+
+    const clientToken = rec.ctEnc ? decryptSecret(rec.ctEnc) : null;
+    const cancelled = await cancelSimplyBookBookingBestEffort(storeConfig, {
+        bookingId: rec.bookingId,
+        clientPublicV2Token: clientToken
+    });
+    return { cancelled, alreadyConfirmed: false, bookingId: rec.bookingId, invoiceId: rec.invoiceId };
 }
 
 /**
@@ -790,9 +929,18 @@ function createPackagesRouter(rpcDeps) {
                 intakeFields
             });
 
+            const connectorProviders = getPaymentProvidersStatus(storeConfig);
+            const hasConnectorPayment = Boolean(connectorProviders.stripe?.configured || connectorProviders.paypal?.configured);
             const nativeProcs = procsRes.status === 'fulfilled' && Array.isArray(procsRes.value) ? procsRes.value : [];
             const stripeNative = nativeProcs.some((p) => p.name.toLowerCase().includes('stripe'));
             const paypalNative = nativeProcs.some((p) => p.name.toLowerCase().includes('paypal'));
+
+            const paymentProviders = hasConnectorPayment
+                ? connectorProviders
+                : {
+                    stripe: { configured: stripeNative, mode: 'simplybook_native' },
+                    paypal: { configured: paypalNative, mode: 'simplybook_native' }
+                };
 
             return res.json({
                 success: true,
@@ -800,10 +948,7 @@ function createPackagesRouter(rpcDeps) {
                 bookingId: created.bookingId,
                 bookingCode: created.bookingCode,
                 nativeProcessors: nativeProcs.map((p) => p.name),
-                paymentProviders: {
-                    stripe: { configured: stripeNative, mode: 'simplybook_native' },
-                    paypal: { configured: paypalNative, mode: 'simplybook_native' }
-                }
+                paymentProviders
             });
         } catch (error) {
             return res.status(error.statusCode || 500).json({
@@ -976,15 +1121,141 @@ function createPackagesRouter(rpcDeps) {
                 });
             }
 
-            // 2. Paid invoice (> $0): initiate SimplyBook's native Stripe or PayPal checkout on THIS invoice!
+            // 2. Paid invoice (> $0):
+            // PRIMARY: Use the store's App Settings Stripe / PayPal credentials (Test/Sandbox now -> Live later with zero code changes!)
+            // FALLBACK: Only if the selected gateway is NOT configured in App Settings, fall back to SimplyBook's native Accept Payments.
             const provider = String(req.body?.paymentProvider || 'stripe').toLowerCase().trim();
             if (provider !== 'stripe' && provider !== 'paypal') {
                 return res.status(400).json({ success: false, error: 'Unsupported paymentProvider. Use "stripe" or "paypal".' });
             }
 
-            // Store consultation return metadata & encrypted client token server-side so callback_url
-            // stays short (~95 chars) instead of embedding >1,000-char signed tokens in SimplyBook's query string!
             const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
+            const connectorProviders = getPaymentProvidersStatus(storeConfig);
+            const useConnectorGateway = provider === 'stripe'
+                ? Boolean(connectorProviders.stripe?.configured)
+                : Boolean(connectorProviders.paypal?.configured);
+
+            if (useConnectorGateway) {
+                if (!storeConfig.bookingSuccessUrl || !storeConfig.bookingCancelUrl) {
+                    return res.status(503).json({
+                        success: false,
+                        error: 'Booking Success URL and Booking Cancel URL must be configured in App Settings.'
+                    });
+                }
+
+                const companyDetails = await fetchCompanyDetails(storeConfig).catch(() => ({ timezone: 'UTC' }));
+                const payRef = crypto.randomBytes(12).toString('hex');
+                const paymentAmount = inv.finalAmount.toFixed(2);
+                const displayTitle = metaServiceName || 'Consultation';
+
+                await saveEphemeralRecord(
+                    `consult_pay:${payRef}`,
+                    {
+                        kind: 'connector_consult_pay',
+                        shop: shop || '',
+                        invoiceId: inv.id,
+                        bookingId,
+                        bookingCode,
+                        provider,
+                        serviceId: metaServiceId,
+                        serviceName: displayTitle,
+                        serviceDuration: metaServiceDuration,
+                        providerId: metaProviderId,
+                        providerName: metaProviderName,
+                        date: metaDate,
+                        time: metaTime,
+                        timezone: companyDetails.timezone || 'UTC',
+                        clientId: clientSession.clientId || inv.clientId || '',
+                        shopifyCustomerId: clientSession.shopifyCustomerId || req.shopifyProxy?.loggedInCustomerId || '',
+                        clientName: clientSession.name || '',
+                        clientEmail: clientSession.email || '',
+                        clientPhone: clientSession.phone || '',
+                        originalPrice: inv.originalPrice,
+                        taxAmount: inv.taxAmount,
+                        discountAmount: inv.discountAmount,
+                        finalAmount: inv.finalAmount,
+                        currency: inv.currency,
+                        couponApplied: Boolean(inv.appliedPromo),
+                        couponCode: inv.appliedPromo?.code || '',
+                        couponTitle: inv.appliedPromo?.title || '',
+                        discountType: inv.appliedPromo?.discountType || '',
+                        discountValue: inv.appliedPromo?.discountValue ?? 0,
+                        ctEnc: encryptSecret(clientSession.publicV2Token)
+                    },
+                    { shop: shop || 'default', ttlMs: 6 * 60 * 60 * 1000 }
+                );
+
+                const cancelToken = signToken(
+                    {
+                        flow: 'consultation_invoice',
+                        shop: shop || '',
+                        payRef,
+                        invoiceId: inv.id,
+                        bookingId,
+                        provider
+                    },
+                    4 * 60 * 60
+                );
+                const cancelCallbackUrl = `${baseUrl}/api/payment/cancel?token=${encodeURIComponent(cancelToken)}`;
+                const stripeSuccessUrl = shop
+                    ? `${baseUrl}/api/stripe/return?shop=${encodeURIComponent(shop)}&session_id={CHECKOUT_SESSION_ID}`
+                    : `${baseUrl}/api/stripe/return?session_id={CHECKOUT_SESSION_ID}`;
+                const paypalReturnUrl = shop
+                    ? `${baseUrl}/api/paypal/capture?shop=${encodeURIComponent(shop)}`
+                    : `${baseUrl}/api/paypal/capture`;
+
+                const payment = provider === 'paypal'
+                    ? await createPayPalOrder(storeConfig, {
+                        amountValue: paymentAmount,
+                        currency: inv.currency,
+                        title: displayTitle,
+                        bookingRef: bookingCode || inv.number || inv.id,
+                        clientName: clientSession.name || 'Client',
+                        clientEmail: clientSession.email || '',
+                        bookingId: bookingId || inv.id,
+                        bookingHash: 'invoice',
+                        flow: 'consultation_invoice',
+                        payRef,
+                        invoiceId: inv.id,
+                        shop,
+                        returnUrl: paypalReturnUrl,
+                        cancelUrl: cancelCallbackUrl
+                    })
+                    : await createStripeCheckoutSession(storeConfig, {
+                        amountValue: paymentAmount,
+                        currency: inv.currency,
+                        title: displayTitle,
+                        bookingRef: bookingCode || inv.number || inv.id,
+                        clientName: clientSession.name || 'Client',
+                        clientEmail: clientSession.email || '',
+                        bookingId: bookingId || inv.id,
+                        bookingHash: 'invoice',
+                        flow: 'consultation_invoice',
+                        payRef,
+                        invoiceId: inv.id,
+                        shop,
+                        successUrl: stripeSuccessUrl,
+                        cancelUrl: cancelCallbackUrl
+                    });
+
+                return res.json({
+                    success: true,
+                    paymentFlow: 'connector',
+                    paymentMode: connectorProviders[provider]?.mode || 'test',
+                    provider,
+                    invoiceId: inv.id,
+                    bookingId,
+                    bookingCode,
+                    amount: paymentAmount,
+                    originalPrice: inv.originalPrice.toFixed(2),
+                    taxAmount: inv.taxAmount.toFixed(2),
+                    discountAmount: inv.discountAmount.toFixed(2),
+                    currency: inv.currency,
+                    ...payment
+                });
+            }
+
+            // FALLBACK: SimplyBook Native Accept Payments (only when store has NOT configured App Settings Stripe/PayPal keys)
             const returnRef = crypto.randomBytes(12).toString('hex');
             await saveEphemeralRecord(
                 `consult_ret:${returnRef}`,
@@ -1459,8 +1730,107 @@ function createPackagesRouter(rpcDeps) {
             const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
             const paymentAmount = finalAmount.toFixed(2);
 
-            // PRIMARY FLOW: SimplyBook Native Accept Payments (`GET /public/payment-processor/pay`)
-            // Store return context in Postgres/DB under a short 24-hex ref so callback_url stays compact (~90 chars).
+            // PRIMARY FLOW: Use the store's App Settings Stripe / PayPal credentials when configured
+            // (Test/Sandbox during testing -> replace with Live keys in App Settings with zero code changes!)
+            const connectorProviderConfigured = provider === 'stripe'
+                ? Boolean(providersStatus.stripe?.configured)
+                : Boolean(providersStatus.paypal?.configured);
+
+            if (connectorProviderConfigured) {
+                const cancelToken = signToken(
+                    {
+                        flow: 'package',
+                        shop: shop || '',
+                        purchaseId: purchase.id,
+                        attemptKey,
+                        provider
+                    },
+                    4 * 60 * 60
+                );
+                const cancelCallbackUrl = `${baseUrl}/api/payment/cancel?token=${encodeURIComponent(cancelToken)}`;
+                const stripeSuccessUrl = shop
+                    ? `${baseUrl}/api/stripe/return?shop=${encodeURIComponent(shop)}&session_id={CHECKOUT_SESSION_ID}`
+                    : `${baseUrl}/api/stripe/return?session_id={CHECKOUT_SESSION_ID}`;
+                const paypalReturnUrl = shop
+                    ? `${baseUrl}/api/paypal/capture?shop=${encodeURIComponent(shop)}&attempt=${encodeURIComponent(attemptKey)}`
+                    : `${baseUrl}/api/paypal/capture?attempt=${encodeURIComponent(attemptKey)}`;
+
+                let payment;
+                try {
+                    payment = provider === 'paypal'
+                        ? await createPayPalOrder(storeConfig, {
+                            amountValue: paymentAmount,
+                            currency,
+                            title: `${pkg.name} (${startDate} – ${expiryDate})`,
+                            bookingRef: nativeInvoice.invoiceNumber || purchase.id,
+                            clientName: customerName,
+                            clientEmail: customerEmail,
+                            bookingId: purchase.id,
+                            bookingHash: 'package',
+                            flow: 'package',
+                            purchaseId: purchase.id,
+                            shop,
+                            returnUrl: paypalReturnUrl,
+                            cancelUrl: cancelCallbackUrl
+                        })
+                        : await createStripeCheckoutSession(storeConfig, {
+                            amountValue: paymentAmount,
+                            currency,
+                            title: `${pkg.name} (${startDate} – ${expiryDate})`,
+                            bookingRef: nativeInvoice.invoiceNumber || purchase.id,
+                            clientName: customerName,
+                            clientEmail: customerEmail,
+                            bookingId: purchase.id,
+                            bookingHash: 'package',
+                            flow: 'package',
+                            purchaseId: purchase.id,
+                            attemptKey,
+                            shop,
+                            successUrl: stripeSuccessUrl,
+                            cancelUrl: cancelCallbackUrl
+                        });
+                } catch (payErr) {
+                    await cancelPendingPackagePurchase(storeConfig, purchase.id, { attemptKey, reason: 'payment_init_failed' });
+                    attemptClaimed = false;
+                    return res.status(502).json({
+                        success: false,
+                        code: 'PAYMENT_INIT_FAILED',
+                        error: `Payment could not be initialized (${payErr.message}). Please try again.`
+                    });
+                }
+
+                await updatePackagePurchase(purchase.id, {
+                    paymentSessionId: payment.sessionId || payment.orderId || ''
+                });
+
+                const paidResponse = {
+                    success: true,
+                    paymentFlow: 'connector',
+                    paymentMode: providersStatus[provider]?.mode || 'test',
+                    purchaseId: purchase.id,
+                    simplybookInvoiceId: nativeInvoice.invoiceId,
+                    simplybookInstanceId: nativeInvoice.packageInstanceId,
+                    packageName: pkg.name,
+                    startDate: purchase.startDate,
+                    expiryDate,
+                    amount: paymentAmount,
+                    originalPrice: originalPrice.toFixed(2),
+                    taxAmount: taxAmount.toFixed(2),
+                    discountAmount: discountAmount.toFixed(2),
+                    currency,
+                    ...payment
+                };
+
+                await updateBookingAttempt(attemptKey, {
+                    status: 'completed',
+                    bookingId: purchase.id,
+                    response: paidResponse
+                });
+
+                return res.json(paidResponse);
+            }
+
+            // FALLBACK FLOW: SimplyBook Native Accept Payments (only when store has NOT configured App Settings Stripe/PayPal keys)
             const pkgReturnRef = crypto.randomBytes(12).toString('hex');
             await saveEphemeralRecord(
                 `pkg_ret:${pkgReturnRef}`,
@@ -1534,115 +1904,13 @@ function createPackagesRouter(rpcDeps) {
                 return res.json(nativePaidResponse);
             }
 
-            // FALLBACK FLOW: Connector-managed Stripe/PayPal + Admin REST v2 accept-payment
-            // Only used when SimplyBook does NOT have the requested processor active in Accept Payments.
-            const connectorReady =
-                (provider === 'stripe' ? providersStatus.stripe.configured : providersStatus.paypal.configured) &&
-                hasSimplyBookAdminV2Credentials(storeConfig);
-
-            if (!connectorReady) {
-                await cancelPendingPackagePurchase(storeConfig, purchase.id, { attemptKey, reason: 'processor_not_configured' });
-                attemptClaimed = false;
-                const availList = Array.isArray(nativePay.availableProcessors) && nativePay.availableProcessors.length
-                    ? ` Active SimplyBook processors: ${nativePay.availableProcessors.join(', ')}.`
-                    : '';
-                return res.status(503).json({
-                    success: false,
-                    code: 'PAYMENT_PROCESSOR_NOT_ACTIVE',
-                    error: `${provider === 'paypal' ? 'PayPal' : 'Stripe'} is not active in SimplyBook Accept Payments for this account.${availList} Enable it in SimplyBook Accept Payments (or configure Connector ${provider === 'paypal' ? 'PayPal' : 'Stripe'} + optional Admin REST v2 credentials in App Settings).`
-                });
-            }
-
-            const cancelToken = signToken(
-                {
-                    flow: 'package',
-                    shop: shop || '',
-                    purchaseId: purchase.id,
-                    attemptKey,
-                    provider
-                },
-                4 * 60 * 60
-            );
-            const cancelCallbackUrl = `${baseUrl}/api/payment/cancel?token=${encodeURIComponent(cancelToken)}`;
-            const stripeSuccessUrl = shop
-                ? `${baseUrl}/api/stripe/return?shop=${encodeURIComponent(shop)}&session_id={CHECKOUT_SESSION_ID}`
-                : `${baseUrl}/api/stripe/return?session_id={CHECKOUT_SESSION_ID}`;
-            const paypalReturnUrl = shop
-                ? `${baseUrl}/api/paypal/capture?shop=${encodeURIComponent(shop)}&attempt=${encodeURIComponent(attemptKey)}`
-                : `${baseUrl}/api/paypal/capture?attempt=${encodeURIComponent(attemptKey)}`;
-
-            let payment;
-            try {
-                payment = provider === 'paypal'
-                    ? await createPayPalOrder(storeConfig, {
-                        amountValue: paymentAmount,
-                        currency,
-                        title: `${pkg.name} (${startDate} – ${expiryDate})`,
-                        bookingRef: nativeInvoice.invoiceNumber || purchase.id,
-                        clientName: customerName,
-                        clientEmail: customerEmail,
-                        bookingId: purchase.id,
-                        bookingHash: 'package',
-                        flow: 'package',
-                        purchaseId: purchase.id,
-                        shop,
-                        returnUrl: paypalReturnUrl,
-                        cancelUrl: cancelCallbackUrl
-                    })
-                    : await createStripeCheckoutSession(storeConfig, {
-                        amountValue: paymentAmount,
-                        currency,
-                        title: `${pkg.name} (${startDate} – ${expiryDate})`,
-                        bookingRef: nativeInvoice.invoiceNumber || purchase.id,
-                        clientName: customerName,
-                        clientEmail: customerEmail,
-                        bookingId: purchase.id,
-                        bookingHash: 'package',
-                        flow: 'package',
-                        purchaseId: purchase.id,
-                        attemptKey,
-                        shop,
-                        successUrl: stripeSuccessUrl,
-                        cancelUrl: cancelCallbackUrl
-                    });
-            } catch (payErr) {
-                await cancelPendingPackagePurchase(storeConfig, purchase.id, { attemptKey, reason: 'payment_init_failed' });
-                attemptClaimed = false;
-                return res.status(502).json({
-                    success: false,
-                    code: 'PAYMENT_INIT_FAILED',
-                    error: `Payment could not be initialized (${payErr.message}). Please try again.`
-                });
-            }
-
-            await updatePackagePurchase(purchase.id, {
-                paymentSessionId: payment.sessionId || payment.orderId || ''
+            await cancelPendingPackagePurchase(storeConfig, purchase.id, { attemptKey, reason: 'processor_not_configured' });
+            attemptClaimed = false;
+            return res.status(503).json({
+                success: false,
+                code: 'PAYMENT_PROCESSOR_NOT_ACTIVE',
+                error: `${provider === 'paypal' ? 'PayPal' : 'Stripe'} is not configured in App Settings (or SimplyBook Accept Payments). Please save your ${provider === 'paypal' ? 'PayPal' : 'Stripe'} credentials in App Settings.`
             });
-
-            const paidResponse = {
-                success: true,
-                paymentFlow: 'connector_fallback',
-                purchaseId: purchase.id,
-                simplybookInvoiceId: nativeInvoice.invoiceId,
-                simplybookInstanceId: nativeInvoice.packageInstanceId,
-                packageName: pkg.name,
-                startDate: purchase.startDate,
-                expiryDate,
-                amount: paymentAmount,
-                originalPrice: originalPrice.toFixed(2),
-                taxAmount: taxAmount.toFixed(2),
-                discountAmount: discountAmount.toFixed(2),
-                currency,
-                ...payment
-            };
-
-            await updateBookingAttempt(attemptKey, {
-                status: 'completed',
-                bookingId: purchase.id,
-                response: paidResponse
-            });
-
-            return res.json(paidResponse);
         } catch (error) {
             if (attemptClaimed && attemptKey) {
                 await releaseBookingAttempt(attemptKey).catch(() => {});
@@ -2663,5 +2931,7 @@ module.exports = {
     createPackagesRouter,
     activatePaidPackagePurchase,
     finalizeVerifiedSimplyBookPackagePurchase,
-    cancelPendingPackagePurchase
+    cancelPendingPackagePurchase,
+    confirmConnectorConsultationInvoice,
+    cancelConnectorConsultationInvoice
 };

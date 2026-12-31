@@ -1174,6 +1174,97 @@ async function activatePackageInSimplyBook(storeConfig, purchase, { paymentProvi
 }
 
 /**
+ * Marks any SimplyBook invoice (consultation or package) as PAID via Admin REST API v2
+ * (`PUT /admin/invoices/{id}/accept-payment`) after verified Connector Stripe/PayPal payment.
+ * Returns cleanly without throwing when optional Admin credentials are not configured.
+ */
+async function acceptSimplyBookInvoicePayment(storeConfig, invoiceId, { paymentProvider = 'stripe' } = {}) {
+    if (!invoiceId) {
+        return { synced: false, reason: 'missing_invoice_id', paidInvoice: null };
+    }
+    const auth = await getSimplyBookAdminV2Token(storeConfig);
+    if (!auth) {
+        return { synced: false, reason: 'admin_credentials_required', paidInvoice: null };
+    }
+
+    let currentInv = null;
+    try {
+        const curRes = await axios.get(
+            `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(invoiceId)}`,
+            { headers: auth.headers, timeout: 10000 }
+        );
+        currentInv = curRes.data;
+    } catch {}
+
+    if (currentInv && (currentInv.status === 'paid' || currentInv.payment_received === true)) {
+        return { synced: true, paidInvoice: currentInv };
+    }
+
+    const prov = String(paymentProvider || 'stripe').toLowerCase();
+    const processorCandidates = prov === 'paypal'
+        ? ['paypal', 'cash', 'delay']
+        : (prov === 'free' ? ['delay', 'cash'] : ['stripe', 'card', 'cash', 'delay']);
+
+    let lastErr = null;
+    for (const processor of processorCandidates) {
+        try {
+            const acceptRes = await axios.put(
+                `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(invoiceId)}/accept-payment`,
+                { payment_processor: processor },
+                { headers: auth.headers, timeout: 12000 }
+            );
+            const paidInvoice = acceptRes.data;
+            if (paidInvoice && (paidInvoice.status === 'paid' || paidInvoice.payment_received === true)) {
+                return { synced: true, paidInvoice };
+            }
+        } catch (err) {
+            lastErr = err;
+            const st = err?.response?.status;
+            if (st === 401 || st === 403 || st === 404) break;
+        }
+    }
+
+    return {
+        synced: false,
+        reason: 'accept_payment_failed',
+        error: extractApiError(lastErr, 'SimplyBook Admin API could not mark invoice as paid'),
+        paidInvoice: null
+    };
+}
+
+/**
+ * Best-effort cancellation of an unpaid Public v2 SimplyBook booking when a customer
+ * clicks Back/Cancel on Stripe or PayPal Checkout. Never throws on cancellation-policy locks.
+ */
+async function cancelSimplyBookBookingBestEffort(storeConfig, { bookingId, clientPublicV2Token = null } = {}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !bookingId) return false;
+
+    if (clientPublicV2Token) {
+        try {
+            await axios.delete(
+                `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(bookingId)}`,
+                { headers: buildPublicV2Headers(company, clientPublicV2Token), params: { reason: 'Payment cancelled by customer' }, timeout: 8000 }
+            );
+            return true;
+        } catch {}
+    }
+
+    try {
+        const auth = await getSimplyBookAdminV2Token(storeConfig);
+        if (auth) {
+            await axios.delete(
+                `${SIMPLYBOOK_REST_V2_URL}/admin/bookings/${encodeURIComponent(bookingId)}`,
+                { headers: auth.headers, timeout: 8000 }
+            );
+            return true;
+        }
+    } catch {}
+
+    return false;
+}
+
+/**
  * Normalizes a native SimplyBook `PackageInstanceEntity` returned by `GET /public/packages/instances`
  * into clean service-level native credit counts.
  * Per SimplyBook OpenAPI spec:
@@ -1949,6 +2040,8 @@ module.exports = {
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,
+    acceptSimplyBookInvoicePayment,
+    cancelSimplyBookBookingBestEffort,
     normalizeNativePackageInstance,
     fetchNativeClientPackageInstances,
     getLiveNativePackageInstance,

@@ -15,7 +15,12 @@ const {
 } = require('./db');
 const { PUBLIC_BASE_URL } = require('./shopify');
 const { signToken, verifyToken } = require('./crypto');
-const { activatePaidPackagePurchase, cancelPendingPackagePurchase } = require('./packages.router');
+const {
+    activatePaidPackagePurchase,
+    cancelPendingPackagePurchase,
+    confirmConnectorConsultationInvoice,
+    cancelConnectorConsultationInvoice
+} = require('./packages.router');
 const { emitConsultationLifecycleEvent } = require('./scheduler.service');
 const { resolveAndValidateCoupon } = require('./coupons.service');
 const {
@@ -1066,20 +1071,26 @@ router.get('/payment-methods-check', async (req, res) => {
 
         const nativeStripe = sbNativeProcs.some((p) => p.name.toLowerCase().includes('stripe'));
         const nativePayPal = sbNativeProcs.some((p) => p.name.toLowerCase().includes('paypal'));
+        const hasConnectorPayment = Boolean(connectorProviders.stripe?.configured || connectorProviders.paypal?.configured);
         const hasNativePayment = nativeInvoiceSupported && (nativeStripe || nativePayPal);
 
-        const providers = hasNativePayment
-            ? {
-                stripe: { configured: nativeStripe, mode: 'simplybook_native' },
-                paypal: { configured: nativePayPal, mode: 'simplybook_native' }
-            }
-            : connectorProviders;
+        // Prioritize the store's App Settings Stripe / PayPal credentials when configured
+        // (Test/Sandbox during testing -> Live when keys are replaced in App Settings, zero code changes!)
+        const providers = hasConnectorPayment
+            ? connectorProviders
+            : (hasNativePayment
+                ? {
+                    stripe: { configured: nativeStripe, mode: 'simplybook_native' },
+                    paypal: { configured: nativePayPal, mode: 'simplybook_native' }
+                }
+                : connectorProviders);
 
         return res.json({
             success: true,
             shop,
             currency: storeConfig.currency,
-            nativeInvoiceSupported: Boolean(hasNativePayment),
+            paymentSource: hasConnectorPayment ? 'app_settings' : (hasNativePayment ? 'simplybook_native' : 'none'),
+            nativeInvoiceSupported: Boolean(nativeInvoiceSupported),
             simplybookNativeProcessors: sbNativeProcs.map((p) => p.name),
             anyConfigured: Boolean(providers.stripe.configured || providers.paypal.configured),
             testModeForced: process.env.BOOKING_TEST_MODE === 'true',
@@ -1574,6 +1585,23 @@ async function handleStripeReturn(req, res) {
                 return res.json({ success: true, flow: 'package', status: 'paid', purchaseId: meta.purchase_id, sessionId: session.id });
             }
 
+            if (meta.flow === 'consultation_invoice' && meta.pay_ref) {
+                const confirmed = await confirmConnectorConsultationInvoice(storeConfig, meta.pay_ref, {
+                    paymentMethod: 'stripe',
+                    transactionId: session.payment_intent || session.id,
+                    paidAmount: session.amount_total !== undefined ? Number((session.amount_total / 100).toFixed(2)) : undefined,
+                    fallbackMeta: meta
+                });
+                const code = confirmed.bookingCode || bookingRef;
+                if (storeConfig.bookingSuccessUrl) {
+                    let target = appendQueryParam(storeConfig.bookingSuccessUrl, 'session_id', session.id, true);
+                    if (code) target = appendQueryParam(target, 'booking_code', code, true);
+                    target = appendQueryParam(target, 'payment_status', 'paid', true);
+                    return res.redirect(target);
+                }
+                return res.json({ success: true, flow: 'consultation_invoice', status: 'paid', sessionId: session.id, bookingCode: code || null });
+            }
+
             if (meta.booking_id && meta.booking_hash) {
                 await confirmSimplyBookBooking(storeConfig, meta, `stripe:${session.id}`, 'stripe');
             }
@@ -1609,6 +1637,8 @@ async function handleStripeReturn(req, res) {
                     attemptKey: meta.attempt_key || null,
                     reason: 'stripe_session_expired'
                 });
+            } else if (meta.flow === 'consultation_invoice' && meta.pay_ref) {
+                await cancelConnectorConsultationInvoice(storeConfig, meta.pay_ref);
             } else if (meta.booking_id && meta.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: meta.booking_id,
@@ -1644,13 +1674,30 @@ async function handlePaymentCancel(req, res) {
     const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
     const payload = token ? verifyToken(token) : null;
 
-    if (!payload || (payload.flow === 'package' ? !payload.purchaseId : (!payload.bookingId || !payload.bookingHash))) {
+    if (!payload || (
+        payload.flow === 'package'
+            ? !payload.purchaseId
+            : (payload.flow === 'consultation_invoice' ? !payload.payRef : (!payload.bookingId || !payload.bookingHash))
+    )) {
         return res.status(400).json({ success: false, error: 'Invalid or expired payment cancel token' });
     }
 
     try {
         const shop = payload.shop ? normalizeShop(payload.shop) : null;
         const storeConfig = await getStoreSettings(shop, { allowEnvFallback: !shop });
+
+        if (payload.flow === 'consultation_invoice') {
+            const consRes = await cancelConnectorConsultationInvoice(storeConfig, payload.payRef);
+            if (consRes.alreadyConfirmed && storeConfig.bookingSuccessUrl) {
+                return res.redirect(appendQueryParam(storeConfig.bookingSuccessUrl, 'booking_code', consRes.bookingCode || payload.bookingId || '', true));
+            }
+            if (storeConfig.bookingCancelUrl) {
+                let redirectUrl = appendQueryParam(storeConfig.bookingCancelUrl, 'cancelled', '1', true);
+                redirectUrl = appendQueryParam(redirectUrl, 'provider', payload.provider || 'payment', true);
+                return res.redirect(redirectUrl);
+            }
+            return res.json({ success: true, cancelled: consRes.cancelled, invoiceId: payload.invoiceId });
+        }
 
         if (payload.flow === 'package') {
             const pkgRes = await cancelPendingPackagePurchase(storeConfig, payload.purchaseId, {
@@ -1763,6 +1810,8 @@ async function handlePayPalCapture(req, res) {
                     attemptKey,
                     reason: `paypal_status_${captureStatus || captureData.status}`
                 });
+            } else if (metadata?.flow === 'consultation_invoice' && metadata?.pay_ref) {
+                await cancelConnectorConsultationInvoice(storeConfig, metadata.pay_ref);
             } else if (metadata?.booking_id && metadata?.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: metadata.booking_id,
@@ -1798,6 +1847,27 @@ async function handlePayPalCapture(req, res) {
                 return res.redirect(redirectUrl);
             }
             return res.json({ success: true, flow: 'package', status: 'COMPLETED', activated: true, purchaseId: metadata.purchase_id, orderId });
+        }
+
+        if (metadata?.flow === 'consultation_invoice' && metadata?.pay_ref) {
+            if (metadata.shop && storeConfig?.shop && normalizeShop(metadata.shop) !== storeConfig.shop) {
+                return res.status(403).json({ success: false, error: 'PayPal order does not belong to this store.' });
+            }
+            const paidVal = capture?.amount?.value !== undefined ? Number(capture.amount.value) : undefined;
+            const confirmed = await confirmConnectorConsultationInvoice(storeConfig, metadata.pay_ref, {
+                paymentMethod: 'paypal',
+                transactionId: capture?.id || orderId,
+                paidAmount: paidVal,
+                fallbackMeta: metadata
+            });
+            const code = confirmed.bookingCode || bookingRef;
+            if (req.method === 'GET' && storeConfig.bookingSuccessUrl) {
+                let redirectUrl = appendQueryParam(storeConfig.bookingSuccessUrl, 'paypal_order_id', orderId, true);
+                if (code) redirectUrl = appendQueryParam(redirectUrl, 'booking_code', code, true);
+                redirectUrl = appendQueryParam(redirectUrl, 'payment_status', 'paid', true);
+                return res.redirect(redirectUrl);
+            }
+            return res.json({ success: true, flow: 'consultation_invoice', status: 'COMPLETED', confirmed: true, orderId, bookingCode: code || null });
         }
 
         if (metadata) {
@@ -1848,6 +1918,21 @@ async function handlePayPalCapture(req, res) {
                         }
                         return res.json({ success: true, flow: 'package', status: 'COMPLETED', activated: true, recovered: true, orderId });
                     }
+                    if (meta?.flow === 'consultation_invoice' && meta?.pay_ref) {
+                        const confirmed = await confirmConnectorConsultationInvoice(storeConfig, meta.pay_ref, {
+                            paymentMethod: 'paypal',
+                            transactionId: cap?.id || orderId,
+                            fallbackMeta: meta
+                        });
+                        const code = confirmed.bookingCode || bookingRef;
+                        if (req.method === 'GET' && storeConfig.bookingSuccessUrl) {
+                            let target = appendQueryParam(storeConfig.bookingSuccessUrl, 'paypal_order_id', orderId, true);
+                            if (code) target = appendQueryParam(target, 'booking_code', code, true);
+                            target = appendQueryParam(target, 'payment_status', 'paid', true);
+                            return res.redirect(target);
+                        }
+                        return res.json({ success: true, flow: 'consultation_invoice', status: 'COMPLETED', confirmed: true, recovered: true, orderId });
+                    }
                     if (meta) {
                         await confirmSimplyBookBooking(storeConfig, meta, `paypal:${cap?.id || orderId}`, 'paypal');
                     }
@@ -1875,6 +1960,8 @@ async function handlePayPalCapture(req, res) {
                         attemptKey,
                         reason: 'paypal_capture_failed'
                     });
+                } else if (meta?.flow === 'consultation_invoice' && meta?.pay_ref) {
+                    await cancelConnectorConsultationInvoice(storeConfig, meta.pay_ref);
                 } else if (meta?.booking_id && meta?.booking_hash) {
                     await cancelUnpaidBookingIfPending(storeConfig, {
                         bookingId: meta.booking_id,
@@ -1926,6 +2013,17 @@ async function handlePayPalWebhook(req, res) {
                     transactionId: resource.id || event.id,
                     paidAmount: paidVal
                 });
+            } else if (metadata?.flow === 'consultation_invoice' && metadata?.pay_ref) {
+                if (metadata.shop && storeConfig?.shop && normalizeShop(metadata.shop) !== storeConfig.shop) {
+                    throw new Error(`Shop mismatch in PayPal consultation webhook (${metadata.shop} !== ${storeConfig.shop})`);
+                }
+                const paidVal = resource?.amount?.value !== undefined ? Number(resource.amount.value) : undefined;
+                await confirmConnectorConsultationInvoice(storeConfig, metadata.pay_ref, {
+                    paymentMethod: 'paypal',
+                    transactionId: resource.id || event.id,
+                    paidAmount: paidVal,
+                    fallbackMeta: metadata
+                });
             } else if (metadata) {
                 await confirmSimplyBookBooking(storeConfig, metadata, `paypal:${resource.id || event.id}`, 'paypal');
             } else {
@@ -1939,6 +2037,8 @@ async function handlePayPalWebhook(req, res) {
                 await cancelPendingPackagePurchase(storeConfig, metadata.purchase_id, {
                     reason: event.event_type
                 });
+            } else if (metadata?.flow === 'consultation_invoice' && metadata?.pay_ref) {
+                await cancelConnectorConsultationInvoice(storeConfig, metadata.pay_ref);
             } else if (metadata?.booking_id && metadata?.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: metadata.booking_id,
@@ -1992,6 +2092,16 @@ async function stripeWebhookHandler(req, res) {
                     transactionId: session.payment_intent || session.id,
                     paidAmount: session.amount_total !== undefined ? Number((session.amount_total / 100).toFixed(2)) : undefined
                 });
+            } else if (meta.flow === 'consultation_invoice' && meta.pay_ref) {
+                if (meta.shop && storeConfig?.shop && normalizeShop(meta.shop) !== storeConfig.shop) {
+                    throw new Error(`Shop mismatch in Stripe consultation webhook (${meta.shop} !== ${storeConfig.shop})`);
+                }
+                await confirmConnectorConsultationInvoice(storeConfig, meta.pay_ref, {
+                    paymentMethod: 'stripe',
+                    transactionId: session.payment_intent || session.id,
+                    paidAmount: session.amount_total !== undefined ? Number((session.amount_total / 100).toFixed(2)) : undefined,
+                    fallbackMeta: meta
+                });
             } else {
                 await confirmSimplyBookBooking(storeConfig, meta, `stripe:${session.id}`, 'stripe');
             }
@@ -2004,6 +2114,8 @@ async function stripeWebhookHandler(req, res) {
                     attemptKey: meta.attempt_key || null,
                     reason: event.type
                 });
+            } else if (meta.flow === 'consultation_invoice' && meta.pay_ref) {
+                await cancelConnectorConsultationInvoice(storeConfig, meta.pay_ref);
             } else if (meta.booking_id && meta.booking_hash) {
                 await cancelUnpaidBookingIfPending(storeConfig, {
                     bookingId: meta.booking_id,

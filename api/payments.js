@@ -37,7 +37,7 @@ async function getPayPalAccessToken(storeConfig) {
     return response.data.access_token;
 }
 
-function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId }) {
+function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId, payRef, invoiceId }) {
     if (flow === 'package' && purchaseId) {
         const pkgMeta = JSON.stringify({
             flow: 'package',
@@ -46,6 +46,17 @@ function buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, 
         });
         if (pkgMeta.length <= 127) return pkgMeta;
         return JSON.stringify({ flow: 'package', purchase_id: String(purchaseId) }).slice(0, 127);
+    }
+
+    if (flow === 'consultation_invoice' && payRef) {
+        const consMeta = JSON.stringify({
+            flow: 'consultation_invoice',
+            pay_ref: String(payRef),
+            invoice_id: invoiceId ? String(invoiceId) : '',
+            shop: shop || ''
+        });
+        if (consMeta.length <= 127) return consMeta;
+        return JSON.stringify({ flow: 'consultation_invoice', pay_ref: String(payRef) }).slice(0, 127);
     }
 
     const full = JSON.stringify({
@@ -97,6 +108,8 @@ async function createStripeCheckoutSession(storeConfig, {
     bookingHash,
     flow,
     purchaseId,
+    payRef,
+    invoiceId,
     attemptKey,
     shop,
     successUrl,
@@ -107,12 +120,14 @@ async function createStripeCheckoutSession(storeConfig, {
     const unitAmount = toStripeUnitAmount(amountValue, currency);
     const metadata = {
         shop: String(shop || ''),
-        booking_id: String(bookingId),
-        booking_hash: String(bookingHash),
+        booking_id: String(bookingId || ''),
+        booking_hash: String(bookingHash || ''),
         booking_code: String(bookingRef || ''),
         client_email: String(clientEmail || ''),
         ...(flow ? { flow: String(flow) } : {}),
         ...(purchaseId ? { purchase_id: String(purchaseId) } : {}),
+        ...(payRef ? { pay_ref: String(payRef) } : {}),
+        ...(invoiceId ? { invoice_id: String(invoiceId) } : {}),
         ...(attemptKey ? { attempt_key: String(attemptKey).slice(0, 500) } : {})
     };
 
@@ -175,6 +190,8 @@ async function createPayPalOrder(storeConfig, {
     bookingHash,
     flow,
     purchaseId,
+    payRef,
+    invoiceId,
     shop,
     returnUrl,
     cancelUrl
@@ -184,7 +201,7 @@ async function createPayPalOrder(storeConfig, {
     const formattedAmount = ZERO_DECIMAL_CURRENCIES.has(currencyCode.toLowerCase())
         ? String(Math.round(parseFloat(amountValue)))
         : parseFloat(amountValue).toFixed(2);
-    const customId = buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId });
+    const customId = buildPayPalCustomId({ bookingId, bookingHash, shop, clientEmail, flow, purchaseId, payRef, invoiceId });
 
     const response = await axios.post(
         `${getPayPalBaseUrl(storeConfig)}/v2/checkout/orders`,
