@@ -65,8 +65,6 @@ function renderInstallPage() {
 function renderSettingsPage(shop) {
     const safeShop = escapeHtml(shop);
     const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
-    const stripeWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/stripe/${shop}`);
-    const paypalWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/paypal/${shop}`);
     const simplybookWebhookUrl = escapeHtml(`${baseUrl}/api/webhook/simplybook/${shop}`);
     const appProxyUrl = escapeHtml(`https://${shop}/apps/booking`);
     const dbReady = isDatabaseConfigured();
@@ -120,7 +118,7 @@ function renderSettingsPage(shop) {
       <div>
         <h1>SimplyBook Connector — App Settings</h1>
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-          <a href="/app/settings" style="text-decoration:none;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;background:#008060;color:#fff;">Store &amp; Payment Settings</a>
+          <a href="/app/settings" style="text-decoration:none;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;background:#008060;color:#fff;">Store &amp; SimplyBook Settings</a>
           <a href="/app/automation" style="text-decoration:none;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;background:#e9ebed;color:#202223;">DataCX &amp; Package Automation</a>
         </div>
       </div>
@@ -133,10 +131,8 @@ function renderSettingsPage(shop) {
 
     <div class="status-row" id="statusBadges">
       <span class="badge" id="badgeSimplybook">SimplyBook: Loading...</span>
-      <span class="badge" id="badgeSimplybookAdmin">Smart Widget (Public v2): Loading...</span>
+      <span class="badge" id="badgeSimplybookV2">Smart Widget (Public v2): Loading...</span>
       <span class="badge" id="badgePaymentSource">Payments: Loading...</span>
-      <span class="badge" id="badgeStripe">Fallback Stripe: Loading...</span>
-      <span class="badge" id="badgePayPal">Fallback PayPal: Loading...</span>
     </div>
 
     <form id="settingsForm">
@@ -214,112 +210,25 @@ function renderSettingsPage(shop) {
           <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection (JSON-RPC + Public REST v2)</button>
         </div>
 
-        <hr style="border:0;border-top:1px solid #e1e3e5;margin:18px 0 14px;" />
-        <h3 style="margin:0 0 4px;font-size:14.5px;">SimplyBook Admin REST API v2 (Optional — Not Required for Native SimplyBook Payments)</h3>
-        <p class="desc" style="margin-bottom:12px;">When Stripe/PayPal are configured inside SimplyBook <em>Accept Payments</em>, package checkout, payment confirmation, activation, and credit redemption run natively via Public REST API v2 with <strong>zero Admin credentials required</strong>. Configure Admin credentials below only if you want optional Admin fallback or Admin booking sync.</p>
-        <div class="grid">
-          <div class="field">
-            <label for="simplybookAdminLogin">SimplyBook Admin User Login</label>
-            <input id="simplybookAdminLogin" name="simplybookAdminLogin" type="text" placeholder="admin_login" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="simplybookAdminPassword">API User Key (<code>api_user_key_...</code>) or Admin Password</label>
-            <input id="simplybookAdminPassword" name="simplybookAdminPassword" type="password" placeholder="api_user_key_... (recommended)" autocomplete="new-password" />
-            <div class="meta">
-              <span id="simplybookAdminPasswordStatus">Not saved</span>
-              <label class="clear-opt hidden" id="clearSimplybookAdminPasswordWrap"><input type="checkbox" id="clearSimplybookAdminPassword" /> Clear</label>
-            </div>
-          </div>
-        </div>
-        <div style="margin-top: 10px;">
-          <button type="button" class="btn-secondary" id="testSimplybookAdminBtn">Test Admin REST v2 Connection (Read-Only)</button>
-        </div>
-
-        <div class="field" style="margin-top: 14px;">
+        <div class="field" style="margin-top: 16px;">
           <label>SimplyBook Booking Lifecycle Webhook URL (create / change / cancel)</label>
           <div class="copy-box">
             <code id="simplybookWebhookUrl">${simplybookWebhookUrl}</code>
             <button type="button" class="btn-secondary" onclick="copyText('simplybookWebhookUrl')">Copy</button>
           </div>
+          <div class="meta"><span>Register this URL in SimplyBook API/Webhook settings so reschedules and cancellations sync automatically to DataCX.</span></div>
         </div>
       </div>
 
       <div class="card" style="background:#f8fbf9;border-color:#b7dccb;">
-        <h2>Active Payment Integration (SimplyBook Native)</h2>
-        <p class="desc" id="paymentSourceSummary" style="margin-bottom:10px;">When your <strong>Smart Widget API Key (Public REST API v2)</strong> is configured above, both <strong>consultations and packages</strong> automatically use the Stripe and PayPal accounts configured inside <strong>SimplyBook &rarr; Accept Payments</strong>. Switching between Test and Live happens directly inside SimplyBook Accept Payments with zero code changes.</p>
+        <h2>Payments (Managed in SimplyBook Accept Payments)</h2>
+        <p class="desc" id="paymentSourceSummary" style="margin-bottom:10px;">Both <strong>consultations and packages</strong> use the Stripe and PayPal credentials configured directly inside <strong>SimplyBook &rarr; Accept Payments</strong>. No payment API keys need to be stored in this app.</p>
         <div style="font-size:12.5px;color:#2c3e35;line-height:1.55;">
-          <strong>How to safely test without real payments:</strong>
+          <strong>Testing &amp; Going Live (Zero Code Changes):</strong>
           <ul style="margin:6px 0 0 18px;padding:0;">
-            <li><strong>100% Discount Coupon (Recommended):</strong> Apply a 100%-off coupon in SimplyBook (e.g. a follow-up consultation coupon or temporary single-use package test coupon) to verify the full <code>$0.00</code> native confirmation, package activation, dynamic booking links, DataCX events, and Booking Success URL redirect without charging a card.</li>
-            <li><strong>SimplyBook Test / Sandbox Window:</strong> Temporarily configure Stripe Test or PayPal Sandbox keys inside <em>SimplyBook &rarr; Accept Payments</em> during a controlled testing window, then switch back to Live keys inside SimplyBook.</li>
+            <li><strong>Testing:</strong> Configure Stripe Test and PayPal Sandbox credentials inside <em>SimplyBook &rarr; Accept Payments</em> (or use a 100%-discount coupon in SimplyBook for <code>$0.00</code> end-to-end verification).</li>
+            <li><strong>Going Live:</strong> Replace the Test/Sandbox credentials with Live Stripe and PayPal credentials inside <em>SimplyBook &rarr; Accept Payments</em> &mdash; no changes are needed in this Shopify app.</li>
           </ul>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Fallback Stripe Payments (Optional — Legacy / Non-Native Fallback Only)</h2>
-        <p class="desc">Only used if SimplyBook Native Accept Payments is unavailable for a store. Stripe Test vs Live mode is detected automatically from the key prefix (<code>sk_test_</code> vs <code>sk_live_</code>). Register the webhook URL below in Stripe Dashboard if using fallback mode (events: <code>checkout.session.completed</code>, <code>checkout.session.expired</code>, <code>checkout.session.async_payment_succeeded</code>, <code>checkout.session.async_payment_failed</code>).</p>
-        <div class="grid">
-          <div class="field">
-            <label for="stripeSecretKey">Stripe Secret Key</label>
-            <input id="stripeSecretKey" name="stripeSecretKey" type="password" placeholder="sk_test_... or sk_live_..." autocomplete="new-password" />
-            <div class="meta">
-              <span id="stripeSecretKeyStatus">Not saved</span>
-              <label class="clear-opt hidden" id="clearStripeSecretKeyWrap"><input type="checkbox" id="clearStripeSecretKey" /> Clear</label>
-            </div>
-          </div>
-          <div class="field">
-            <label for="stripeWebhookSecret">Stripe Webhook Secret</label>
-            <input id="stripeWebhookSecret" name="stripeWebhookSecret" type="password" placeholder="whsec_..." autocomplete="new-password" />
-            <div class="meta">
-              <span id="stripeWebhookSecretStatus">Not saved</span>
-              <label class="clear-opt hidden" id="clearStripeWebhookSecretWrap"><input type="checkbox" id="clearStripeWebhookSecret" /> Clear</label>
-            </div>
-          </div>
-        </div>
-        <div class="field" style="margin-top: 14px;">
-          <label>Store Stripe Webhook Endpoint</label>
-          <div class="copy-box">
-            <code id="stripeWebhookUrl">${stripeWebhookUrl}</code>
-            <button type="button" class="btn-secondary" onclick="copyText('stripeWebhookUrl')">Copy</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Fallback PayPal Payments (Optional — Legacy / Non-Native Fallback Only)</h2>
-        <p class="desc">Only used if SimplyBook Native Accept Payments is unavailable for a store. PayPal environment (Sandbox vs Live) is <strong>auto-detected automatically from your credentials when you save</strong> — no manual mode switch needed. Register the webhook URL below in PayPal Developer Dashboard if using fallback mode (events: <code>PAYMENT.CAPTURE.COMPLETED</code>, <code>PAYMENT.CAPTURE.DENIED</code>).</p>
-        <div class="grid">
-          <div class="field">
-            <label>Detected PayPal Environment (Auto)</label>
-            <div class="copy-box" style="background:#f8f9fa;"><code id="paypalDetectedMode">Not configured</code></div>
-            <div class="meta"><span>Automatically verified against PayPal Sandbox &amp; Live OAuth when credentials are saved.</span></div>
-          </div>
-          <div class="field">
-            <label for="paypalWebhookId">PayPal Webhook ID</label>
-            <input id="paypalWebhookId" name="paypalWebhookId" type="text" placeholder="PayPal Webhook ID" autocomplete="off" />
-          </div>
-        </div>
-        <div class="grid">
-          <div class="field">
-            <label for="paypalClientId">PayPal Client ID</label>
-            <input id="paypalClientId" name="paypalClientId" type="text" placeholder="PayPal Client ID" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="paypalClientSecret">PayPal Client Secret</label>
-            <input id="paypalClientSecret" name="paypalClientSecret" type="password" placeholder="Enter new PayPal Client Secret" autocomplete="new-password" />
-            <div class="meta">
-              <span id="paypalClientSecretStatus">Not saved</span>
-              <label class="clear-opt hidden" id="clearPaypalClientSecretWrap"><input type="checkbox" id="clearPaypalClientSecret" /> Clear</label>
-            </div>
-          </div>
-        </div>
-        <div class="field" style="margin-top: 14px;">
-          <label>Store PayPal Webhook Endpoint</label>
-          <div class="copy-box">
-            <code id="paypalWebhookUrl">${paypalWebhookUrl}</code>
-            <button type="button" class="btn-secondary" onclick="copyText('paypalWebhookUrl')">Copy</button>
-          </div>
         </div>
       </div>
 
@@ -371,21 +280,14 @@ function renderSettingsPage(shop) {
       document.getElementById('storefrontDomain').value = s.storefrontDomain || '';
       document.getElementById('bookingSuccessUrl').value = s.bookingSuccessUrl || '';
       document.getElementById('bookingCancelUrl').value = s.bookingCancelUrl || '';
-      document.getElementById('currency').value = s.currency || 'EUR';
+      document.getElementById('currency').value = s.currency || 'USD';
       document.getElementById('simplybookCompanyLogin').value = s.simplybookCompanyLogin || '';
-      document.getElementById('simplybookAdminLogin').value = s.simplybookAdminLogin || '';
       document.getElementById('simplybookCountryFieldHash').value = s.simplybookCountryFieldHash || '';
-      document.getElementById('paypalClientId').value = s.paypalClientId || '';
-      document.getElementById('paypalWebhookId').value = s.paypalWebhookId || '';
 
       setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
       setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
       setSecretUI('simplybookWidgetApiKey', s.hasSimplybookWidgetApiKey, s.simplybookWidgetApiKeyMasked);
-      setSecretUI('simplybookAdminPassword', s.hasSimplybookAdminPassword, s.simplybookAdminPasswordMasked);
       setSecretUI('shopifyMultipassSecret', s.hasShopifyMultipassSecret, s.shopifyMultipassSecretMasked);
-      setSecretUI('stripeSecretKey', s.hasStripeSecretKey, s.stripeSecretKeyMasked);
-      setSecretUI('stripeWebhookSecret', s.hasStripeWebhookSecret, s.stripeWebhookSecretMasked);
-      setSecretUI('paypalClientSecret', s.hasPaypalClientSecret, s.paypalClientSecretMasked);
 
       const sbOk = Boolean(s.simplybookCompanyLogin && s.hasSimplybookApiKey && s.hasSimplybookApiSecret);
       const bSb = document.getElementById('badgeSimplybook');
@@ -393,13 +295,9 @@ function renderSettingsPage(shop) {
       bSb.className = 'badge' + (sbOk ? ' ok' : '');
 
       const sbV2Ok = Boolean(s.simplybookCompanyLogin && s.hasSimplybookWidgetApiKey);
-      const bAdm = document.getElementById('badgeSimplybookAdmin');
-      bAdm.textContent = sbV2Ok
-        ? 'Smart Widget (Public v2): Configured'
-        : (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword
-            ? 'Admin REST v2: Configured'
-            : 'Smart Widget (Public v2): Not Configured');
-      bAdm.className = 'badge' + ((sbV2Ok || (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword)) ? ' ok' : '');
+      const bV2 = document.getElementById('badgeSimplybookV2');
+      bV2.textContent = sbV2Ok ? 'Smart Widget (Public v2): Configured' : 'Smart Widget (Public v2): Not Configured';
+      bV2.className = 'badge' + (sbV2Ok ? ' ok' : '');
 
       const nativeProcs = Array.isArray(paymentArchitecture?.nativeProcessors) ? paymentArchitecture.nativeProcessors : [];
       const isNativeActive = paymentArchitecture?.mode === 'simplybook_native' || (sbV2Ok && nativeProcs.length > 0);
@@ -408,33 +306,14 @@ function renderSettingsPage(shop) {
         const procNames = nativeProcs.length
           ? nativeProcs.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(', ')
           : 'Accept Payments';
-        bSrc.textContent = 'Active Payments: SimplyBook Native (' + procNames + ')';
+        bSrc.textContent = 'Payments: SimplyBook Native (' + procNames + ')';
         bSrc.className = 'badge ok';
       } else {
         bSrc.textContent = sbV2Ok
-          ? 'Active Payments: SimplyBook Native (Check Accept Payments)'
-          : 'Active Payments: Connector Fallback Keys';
+          ? 'Payments: Check SimplyBook Accept Payments'
+          : 'Payments: Configure Smart Widget API Key';
         bSrc.className = 'badge';
       }
-
-      const prefix = isNativeActive ? 'Fallback ' : '';
-      const bSt = document.getElementById('badgeStripe');
-      bSt.textContent = s.hasStripeSecretKey
-        ? (prefix + 'Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)'))
-        : (prefix + 'Stripe: Not Configured');
-      bSt.className = 'badge' + (!isNativeActive && s.hasStripeSecretKey && s.hasStripeWebhookSecret ? ' ok' : '');
-
-      const ppOk = Boolean(s.paypalClientId && s.hasPaypalClientSecret);
-      const ppModeText = ppOk ? (s.paypalMode === 'live' ? 'LIVE' : 'SANDBOX') : 'Not configured';
-      const ppDetEl = document.getElementById('paypalDetectedMode');
-      if (ppDetEl) {
-        ppDetEl.textContent = ppOk ? (ppModeText + ' (auto-detected from credentials)') : 'Not configured';
-      }
-      const bPp = document.getElementById('badgePayPal');
-      bPp.textContent = ppOk
-        ? (prefix + 'PayPal: ' + ppModeText + (s.paypalWebhookId ? '' : ' (No Webhook ID)'))
-        : (prefix + 'PayPal: Not Configured');
-      bPp.className = 'badge' + (!isNativeActive && ppOk && s.paypalWebhookId ? ' ok' : '');
 
       document.getElementById('lastUpdated').textContent = s.updatedAt
         ? ('Last saved: ' + new Date(s.updatedAt).toLocaleString())
@@ -466,9 +345,6 @@ function renderSettingsPage(shop) {
         bookingCancelUrl: document.getElementById('bookingCancelUrl').value.trim(),
         currency: document.getElementById('currency').value.trim().toUpperCase(),
         simplybookCompanyLogin: document.getElementById('simplybookCompanyLogin').value.trim(),
-        simplybookAdminLogin: document.getElementById('simplybookAdminLogin').value.trim(),
-        simplybookAdminPassword: document.getElementById('simplybookAdminPassword').value.trim(),
-        clearSimplybookAdminPassword: document.getElementById('clearSimplybookAdminPassword').checked,
         simplybookCountryFieldHash: document.getElementById('simplybookCountryFieldHash').value.trim(),
         shopifyMultipassSecret: document.getElementById('shopifyMultipassSecret').value.trim(),
         clearShopifyMultipassSecret: document.getElementById('clearShopifyMultipassSecret').checked,
@@ -477,15 +353,7 @@ function renderSettingsPage(shop) {
         simplybookWidgetApiKey: document.getElementById('simplybookWidgetApiKey').value.trim(),
         clearSimplybookApiKey: document.getElementById('clearSimplybookApiKey').checked,
         clearSimplybookApiSecret: document.getElementById('clearSimplybookApiSecret').checked,
-        clearSimplybookWidgetApiKey: document.getElementById('clearSimplybookWidgetApiKey').checked,
-        stripeSecretKey: document.getElementById('stripeSecretKey').value.trim(),
-        stripeWebhookSecret: document.getElementById('stripeWebhookSecret').value.trim(),
-        clearStripeSecretKey: document.getElementById('clearStripeSecretKey').checked,
-        clearStripeWebhookSecret: document.getElementById('clearStripeWebhookSecret').checked,
-        paypalClientId: document.getElementById('paypalClientId').value.trim(),
-        paypalClientSecret: document.getElementById('paypalClientSecret').value.trim(),
-        paypalWebhookId: document.getElementById('paypalWebhookId').value.trim(),
-        clearPaypalClientSecret: document.getElementById('clearPaypalClientSecret').checked
+        clearSimplybookWidgetApiKey: document.getElementById('clearSimplybookWidgetApiKey').checked
       };
 
       try {
@@ -503,10 +371,7 @@ function renderSettingsPage(shop) {
           showAlert('err', data.error || 'Failed to save settings.');
         } else {
           applySettings(data.settings, data.paymentArchitecture);
-          const ppNote = data.paypalDetection?.verified
-            ? (' PayPal environment auto-detected: ' + data.paypalDetection.mode.toUpperCase() + '.')
-            : '';
-          showAlert('ok', 'Store settings saved successfully.' + ppNote);
+          showAlert('ok', 'Store settings saved successfully.');
         }
       } catch (err) {
         showAlert('err', 'Network error while saving settings: ' + err.message);
@@ -543,31 +408,6 @@ function renderSettingsPage(shop) {
       } finally {
         btn.disabled = false;
         btn.textContent = 'Test Saved SimplyBook Connection (JSON-RPC + Public REST v2)';
-      }
-    });
-
-    document.getElementById('testSimplybookAdminBtn').addEventListener('click', async () => {
-      const btn = document.getElementById('testSimplybookAdminBtn');
-      btn.disabled = true;
-      btn.textContent = 'Testing Admin REST v2...';
-      try {
-        const res = await fetch('/api/admin/settings/test-simplybook-admin', {
-          method: 'POST',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' },
-          credentials: 'same-origin'
-        });
-        const data = await res.json();
-        if (res.ok && data.success && data.probe?.authenticated) {
-          const caps = Object.entries(data.probe.capabilities || {}).map(([k, v]) => k + ':' + (v.supported ? 'OK' : 'HTTP ' + v.status)).join(', ');
-          showAlert('ok', 'SimplyBook Admin REST v2 verified for ' + data.probe.companyLogin + ' (' + caps + ').');
-        } else {
-          showAlert('err', data.error || data.probe?.error || 'SimplyBook Admin REST v2 connection failed.');
-        }
-      } catch (err) {
-        showAlert('err', 'Admin REST v2 test error: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Test Admin REST v2 Connection (Read-Only)';
       }
     });
 
