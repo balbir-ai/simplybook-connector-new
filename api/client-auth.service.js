@@ -74,15 +74,27 @@ function extractSimplyBookV2Error(err, fallback = 'SimplyBook Public REST API v2
 }
 
 /**
- * Obtains a Public REST API v2 token via POST /public/auth/token (Company Login + API Key).
- * Note: Per SimplyBook's official OpenAPI v2 spec, POST /public/auth/token requires the
- * "Smart widget" custom feature to be enabled in SimplyBook.
+ * Obtains a Public REST API v2 token via POST /public/auth/token.
+ * Uses the dedicated Smart Widget API Key (`simplybookWidgetApiKey`) when configured
+ * (leaving `simplybookApiKey` untouched for legacy JSON-RPC consultations), falling back
+ * to `simplybookApiKey` only if `simplybookWidgetApiKey` is not saved.
  */
 async function getSimplyBookPublicV2Token(storeConfig) {
     const company = String(storeConfig?.simplybookCompanyLogin || '').trim();
-    const key = String(storeConfig?.simplybookApiKey || '').trim();
+    const widgetKey = String(storeConfig?.simplybookWidgetApiKey || '').trim();
+    const rpcKey = String(storeConfig?.simplybookApiKey || '').trim();
+    const key = widgetKey || rpcKey;
+    const keySource = widgetKey ? 'widget_api_key' : 'api_key';
+
     if (!company || !key) {
-        return { ok: false, company, token: null, error: 'SimplyBook Company Login or API Key is missing.', statusCode: 400 };
+        return {
+            ok: false,
+            company,
+            token: null,
+            keySource,
+            error: 'SimplyBook Company Login or Smart Widget API Key is missing.',
+            statusCode: 400
+        };
     }
 
     try {
@@ -93,12 +105,27 @@ async function getSimplyBookPublicV2Token(storeConfig) {
         );
         const token = res.data?.token || '';
         if (!token) {
-            return { ok: false, company, token: null, error: 'SimplyBook /public/auth/token returned no token.', statusCode: res.status || 502 };
+            return {
+                ok: false,
+                company,
+                token: null,
+                keySource,
+                error: 'SimplyBook /public/auth/token returned no token.',
+                statusCode: res.status || 502
+            };
         }
-        return { ok: true, company, token, method: 'public_v2_auth_token', error: null, statusCode: 200 };
+        return { ok: true, company, token, keySource, method: 'public_v2_auth_token', error: null, statusCode: 200 };
     } catch (err) {
         const parsed = extractSimplyBookV2Error(err, 'POST /public/auth/token failed');
-        return { ok: false, company, token: null, method: null, error: parsed.message, statusCode: parsed.statusCode };
+        return {
+            ok: false,
+            company,
+            token: null,
+            keySource,
+            method: null,
+            error: parsed.message,
+            statusCode: parsed.statusCode
+        };
     }
 }
 
@@ -121,14 +148,30 @@ async function getSimplyBookJsonRpcPublicToken(storeConfig) {
 
 /**
  * Read-only probe for App Settings: checks whether SimplyBook Public REST API v2
- * (/public/auth/token) accepts this store's saved Company Login + API Key.
+ * (/public/auth/token) accepts this store's saved Smart Widget API Key and discovers
+ * active SimplyBook native payment processors (GET /public/payment-processor).
  */
 async function probeSimplyBookPublicV2Auth(storeConfig) {
     const primary = await getSimplyBookPublicV2Token(storeConfig);
     if (primary.ok) {
+        let nativeProcessors = [];
+        try {
+            const pRes = await axios.get(`${SIMPLYBOOK_REST_V2_URL}/public/payment-processor`, {
+                headers: {
+                    'X-Company-Login': primary.company,
+                    'X-Token': primary.token,
+                    Accept: 'application/json'
+                },
+                timeout: 8000
+            });
+            const list = Array.isArray(pRes.data?.data) ? pRes.data.data : (Array.isArray(pRes.data) ? pRes.data : []);
+            nativeProcessors = list.filter((p) => p && p.name && p.is_active !== false).map((p) => String(p.name).trim());
+        } catch {}
         return {
             ok: true,
             method: primary.method,
+            keySource: primary.keySource,
+            nativeProcessors,
             statusCode: 200,
             error: null
         };
@@ -136,10 +179,14 @@ async function probeSimplyBookPublicV2Auth(storeConfig) {
     return {
         ok: false,
         method: null,
+        keySource: primary.keySource,
+        nativeProcessors: [],
         statusCode: primary.statusCode || 401,
         error: primary.error,
         hint: primary.statusCode === 401
-            ? 'SimplyBook REST API v2 (/public/auth/token) rejected the API Key. Ensure the "Smart widget" custom feature is enabled in SimplyBook Custom Features and that the API Key matches.'
+            ? (primary.keySource === 'widget_api_key'
+                ? 'SimplyBook /public/auth/token rejected the saved Smart Widget API Key. Double-check the exact API key copied from SimplyBook Smart Widget settings.'
+                : 'Save the separate Smart Widget API Key (from SimplyBook Custom Features -> Smart widget) in the Smart Widget API Key field above.')
             : 'SimplyBook Public REST API v2 could not be reached.'
     };
 }

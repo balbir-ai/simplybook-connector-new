@@ -124,6 +124,7 @@ async function ensureSchema() {
                     simplybook_company_login TEXT,
                     simplybook_api_key_enc TEXT,
                     simplybook_api_secret_enc TEXT,
+                    simplybook_widget_api_key_enc TEXT,
                     simplybook_country_field_hash TEXT,
                     stripe_secret_key_enc TEXT,
                     stripe_webhook_secret_enc TEXT,
@@ -145,6 +146,7 @@ async function ensureSchema() {
                 );
             `);
             // Safe idempotent column migrations for existing store_settings tables
+            await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS simplybook_widget_api_key_enc TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS simplybook_admin_login TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS simplybook_admin_password_enc TEXT;`);
             await db.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS datacx_endpoint TEXT;`);
@@ -461,6 +463,7 @@ function getEnvFallbackSettings(shop) {
         simplybookCompanyLogin: (process.env.SIMPLYBOOK_COMPANY_LOGIN || '').trim(),
         simplybookApiKey: (process.env.SIMPLYBOOK_API_KEY || '').trim(),
         simplybookApiSecret: (process.env.SIMPLYBOOK_API_SECRET || '').trim(),
+        simplybookWidgetApiKey: (process.env.SIMPLYBOOK_WIDGET_API_KEY || '').trim(),
         simplybookCountryFieldHash: (process.env.SIMPLYBOOK_COUNTRY_FIELD_HASH || '').trim(),
         stripeSecretKey: (process.env.STRIPE_SECRET_KEY || '').trim(),
         stripeWebhookSecret: (process.env.STRIPE_WEBHOOK_SECRET || '').trim(),
@@ -496,6 +499,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
             simplybookCompanyLogin: '',
             simplybookApiKey: '',
             simplybookApiSecret: '',
+            simplybookWidgetApiKey: '',
             simplybookCountryFieldHash: '',
             stripeSecretKey: '',
             stripeWebhookSecret: '',
@@ -525,6 +529,7 @@ function rowToSettings(shop, row, allowEnvFallback = false) {
         simplybookCompanyLogin: row.simplybook_company_login || fallback?.simplybookCompanyLogin || '',
         simplybookApiKey: decryptSecret(row.simplybook_api_key_enc) || fallback?.simplybookApiKey || '',
         simplybookApiSecret: decryptSecret(row.simplybook_api_secret_enc) || fallback?.simplybookApiSecret || '',
+        simplybookWidgetApiKey: decryptSecret(row.simplybook_widget_api_key_enc) || fallback?.simplybookWidgetApiKey || '',
         simplybookCountryFieldHash: row.simplybook_country_field_hash || fallback?.simplybookCountryFieldHash || '',
         stripeSecretKey: decryptSecret(row.stripe_secret_key_enc) || fallback?.stripeSecretKey || '',
         stripeWebhookSecret: decryptSecret(row.stripe_webhook_secret_enc) || fallback?.stripeWebhookSecret || '',
@@ -593,6 +598,8 @@ function toPublicSettings(settings) {
         simplybookApiKeyMasked: maskSecret(settings.simplybookApiKey),
         hasSimplybookApiSecret: Boolean(settings.simplybookApiSecret),
         simplybookApiSecretMasked: maskSecret(settings.simplybookApiSecret),
+        hasSimplybookWidgetApiKey: Boolean(settings.simplybookWidgetApiKey),
+        simplybookWidgetApiKeyMasked: maskSecret(settings.simplybookWidgetApiKey),
         hasStripeSecretKey: Boolean(settings.stripeSecretKey),
         stripeSecretKeyMasked: maskSecret(settings.stripeSecretKey),
         stripeMode: settings.stripeSecretKey.startsWith('sk_live_') ? 'live' : (settings.stripeSecretKey ? 'test' : 'unconfigured'),
@@ -737,6 +744,11 @@ async function upsertStoreSettings(shop, input = {}) {
         input.simplybookApiSecret,
         Boolean(input.clearSimplybookApiSecret)
     );
+    const simplybookWidgetApiKeyEnc = resolveUpdatedSecret(
+        existing.simplybook_widget_api_key_enc,
+        input.simplybookWidgetApiKey,
+        Boolean(input.clearSimplybookWidgetApiKey)
+    );
     const stripeSecretKeyEnc = resolveUpdatedSecret(
         existing.stripe_secret_key_enc,
         input.stripeSecretKey,
@@ -764,6 +776,7 @@ async function upsertStoreSettings(shop, input = {}) {
             simplybook_company_login: simplybookCompanyLogin,
             simplybook_api_key_enc: simplybookApiKeyEnc,
             simplybook_api_secret_enc: simplybookApiSecretEnc,
+            simplybook_widget_api_key_enc: simplybookWidgetApiKeyEnc,
             simplybook_country_field_hash: simplybookCountryFieldHash,
             stripe_secret_key_enc: stripeSecretKeyEnc,
             stripe_webhook_secret_enc: stripeWebhookSecretEnc,
@@ -797,6 +810,7 @@ async function upsertStoreSettings(shop, input = {}) {
             simplybook_company_login,
             simplybook_api_key_enc,
             simplybook_api_secret_enc,
+            simplybook_widget_api_key_enc,
             simplybook_country_field_hash,
             stripe_secret_key_enc,
             stripe_webhook_secret_enc,
@@ -814,7 +828,7 @@ async function upsertStoreSettings(shop, input = {}) {
             storefront_domain,
             shopify_multipass_secret_enc,
             updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,NOW())
         ON CONFLICT (shop) DO UPDATE SET
             booking_success_url = EXCLUDED.booking_success_url,
             booking_cancel_url = EXCLUDED.booking_cancel_url,
@@ -822,6 +836,7 @@ async function upsertStoreSettings(shop, input = {}) {
             simplybook_company_login = EXCLUDED.simplybook_company_login,
             simplybook_api_key_enc = EXCLUDED.simplybook_api_key_enc,
             simplybook_api_secret_enc = EXCLUDED.simplybook_api_secret_enc,
+            simplybook_widget_api_key_enc = EXCLUDED.simplybook_widget_api_key_enc,
             simplybook_country_field_hash = EXCLUDED.simplybook_country_field_hash,
             stripe_secret_key_enc = EXCLUDED.stripe_secret_key_enc,
             stripe_webhook_secret_enc = EXCLUDED.stripe_webhook_secret_enc,
@@ -848,6 +863,7 @@ async function upsertStoreSettings(shop, input = {}) {
             simplybookCompanyLogin,
             simplybookApiKeyEnc,
             simplybookApiSecretEnc,
+            simplybookWidgetApiKeyEnc,
             simplybookCountryFieldHash,
             stripeSecretKeyEnc,
             stripeWebhookSecretEnc,

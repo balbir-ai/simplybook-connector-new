@@ -581,7 +581,7 @@ function createPackagesRouter(rpcDeps) {
                         code: 'SIMPLYBOOK_PUBLIC_V2_UNAVAILABLE',
                         requireClientAuth: false,
                         publicV2Error: clientSession.publicV2Error,
-                        error: `Your account is signed in, but SimplyBook Public REST API v2 is not enabled or rejected the store API key (${clientSession.publicV2Error}). Please enable SimplyBook's "Smart widget" custom feature and verify your API Key in App Settings.`
+                        error: `Your account is signed in, but SimplyBook Public REST API v2 rejected authentication (${clientSession.publicV2Error}). Please save your Smart Widget API Key in App Settings and verify the connection.`
                     }
                 };
             }
@@ -1105,7 +1105,7 @@ function createPackagesRouter(rpcDeps) {
                     code: 'SIMPLYBOOK_PUBLIC_V2_UNAVAILABLE',
                     requireClientAuth: false,
                     publicV2Error: clientSession.publicV2Error,
-                    error: `Your account is signed in, but SimplyBook Public REST API v2 is unavailable (${clientSession.publicV2Error}). Please enable SimplyBook's "Smart widget" custom feature and verify your API Key in App Settings.`
+                    error: `Your account is signed in, but SimplyBook Public REST API v2 is unavailable (${clientSession.publicV2Error}). Please save your Smart Widget API Key in App Settings and verify the connection.`
                 });
             }
 

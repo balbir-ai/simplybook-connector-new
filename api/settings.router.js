@@ -184,15 +184,15 @@ function renderSettingsPage(shop) {
         </div>
         <div class="grid">
           <div class="field">
-            <label for="simplybookApiKey">API Key</label>
-            <input id="simplybookApiKey" name="simplybookApiKey" type="password" placeholder="Enter new API key" autocomplete="new-password" />
+            <label for="simplybookApiKey">API Key (JSON-RPC — Consultations)</label>
+            <input id="simplybookApiKey" name="simplybookApiKey" type="password" placeholder="Enter new JSON-RPC API key" autocomplete="new-password" />
             <div class="meta">
               <span id="simplybookApiKeyStatus">Not saved</span>
               <label class="clear-opt hidden" id="clearSimplybookApiKeyWrap"><input type="checkbox" id="clearSimplybookApiKey" /> Clear</label>
             </div>
           </div>
           <div class="field">
-            <label for="simplybookApiSecret">API Secret</label>
+            <label for="simplybookApiSecret">API Secret (JSON-RPC — Consultations)</label>
             <input id="simplybookApiSecret" name="simplybookApiSecret" type="password" placeholder="Enter new API secret" autocomplete="new-password" />
             <div class="meta">
               <span id="simplybookApiSecretStatus">Not saved</span>
@@ -200,8 +200,17 @@ function renderSettingsPage(shop) {
             </div>
           </div>
         </div>
+        <div class="field" style="margin-top: 14px;">
+          <label for="simplybookWidgetApiKey">Smart Widget API Key (Public REST API v2 — Native Packages, Payments &amp; Credits)</label>
+          <input id="simplybookWidgetApiKey" name="simplybookWidgetApiKey" type="password" placeholder="Paste Widget API Key from SimplyBook Smart Widget code" autocomplete="new-password" />
+          <div class="meta">
+            <span id="simplybookWidgetApiKeyStatus">Not saved</span>
+            <label class="clear-opt hidden" id="clearSimplybookWidgetApiKeyWrap"><input type="checkbox" id="clearSimplybookWidgetApiKey" /> Clear</label>
+          </div>
+          <div class="meta"><span>Used exclusively for SimplyBook Public REST API v2 (<code>/public/auth/token</code>) so package purchases, native Stripe/PayPal payments, activation, and $0 package consultation bookings work without Admin API credentials. Your JSON-RPC API Key above remains unchanged for normal consultations.</span></div>
+        </div>
         <div style="margin-top: 12px;">
-          <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection</button>
+          <button type="button" class="btn-secondary" id="testSimplybookBtn">Test Saved SimplyBook Connection (JSON-RPC + Public REST v2)</button>
         </div>
 
         <hr style="border:0;border-top:1px solid #e1e3e5;margin:18px 0 14px;" />
@@ -361,6 +370,7 @@ function renderSettingsPage(shop) {
 
       setSecretUI('simplybookApiKey', s.hasSimplybookApiKey, s.simplybookApiKeyMasked);
       setSecretUI('simplybookApiSecret', s.hasSimplybookApiSecret, s.simplybookApiSecretMasked);
+      setSecretUI('simplybookWidgetApiKey', s.hasSimplybookWidgetApiKey, s.simplybookWidgetApiKeyMasked);
       setSecretUI('simplybookAdminPassword', s.hasSimplybookAdminPassword, s.simplybookAdminPasswordMasked);
       setSecretUI('shopifyMultipassSecret', s.hasShopifyMultipassSecret, s.shopifyMultipassSecretMasked);
       setSecretUI('stripeSecretKey', s.hasStripeSecretKey, s.stripeSecretKeyMasked);
@@ -372,10 +382,14 @@ function renderSettingsPage(shop) {
       bSb.textContent = sbOk ? 'SimplyBook: Configured' : 'SimplyBook: Incomplete';
       bSb.className = 'badge' + (sbOk ? ' ok' : '');
 
-      const sbAdmOk = Boolean(s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword);
+      const sbAdmOk = Boolean(s.simplybookCompanyLogin && s.hasSimplybookWidgetApiKey);
       const bAdm = document.getElementById('badgeSimplybookAdmin');
-      bAdm.textContent = sbAdmOk ? 'Admin REST v2: Configured' : 'Admin REST v2: Not Configured';
-      bAdm.className = 'badge' + (sbAdmOk ? ' ok' : '');
+      bAdm.textContent = sbAdmOk
+        ? 'Smart Widget (Public v2): Configured'
+        : (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword
+            ? 'Admin REST v2: Configured'
+            : 'Smart Widget (Public v2): Not Configured');
+      bAdm.className = 'badge' + ((sbAdmOk || (s.simplybookCompanyLogin && s.simplybookAdminLogin && s.hasSimplybookAdminPassword)) ? ' ok' : '');
 
       const bSt = document.getElementById('badgeStripe');
       bSt.textContent = s.hasStripeSecretKey ? ('Stripe: ' + s.stripeMode.toUpperCase() + (s.hasStripeWebhookSecret ? '' : ' (No Webhook Secret)')) : 'Stripe: Not Configured';
@@ -424,8 +438,10 @@ function renderSettingsPage(shop) {
         clearShopifyMultipassSecret: document.getElementById('clearShopifyMultipassSecret').checked,
         simplybookApiKey: document.getElementById('simplybookApiKey').value.trim(),
         simplybookApiSecret: document.getElementById('simplybookApiSecret').value.trim(),
+        simplybookWidgetApiKey: document.getElementById('simplybookWidgetApiKey').value.trim(),
         clearSimplybookApiKey: document.getElementById('clearSimplybookApiKey').checked,
         clearSimplybookApiSecret: document.getElementById('clearSimplybookApiSecret').checked,
+        clearSimplybookWidgetApiKey: document.getElementById('clearSimplybookWidgetApiKey').checked,
         stripeSecretKey: document.getElementById('stripeSecretKey').value.trim(),
         stripeWebhookSecret: document.getElementById('stripeWebhookSecret').value.trim(),
         clearStripeSecretKey: document.getElementById('clearStripeSecretKey').checked,
@@ -474,9 +490,12 @@ function renderSettingsPage(shop) {
         });
         const data = await res.json();
         if (res.ok && data.success) {
+          const procs = Array.isArray(data.publicV2?.nativeProcessors) && data.publicV2.nativeProcessors.length
+            ? (' Active native payment processors: ' + data.publicV2.nativeProcessors.join(', ') + '.')
+            : '';
           const v2Note = data.publicV2?.ok
-            ? ' Public REST API v2 (packages) is also verified.'
-            : ' Warning: Public REST API v2 returned: ' + (data.publicV2?.error || 'unavailable') + ' — ' + (data.publicV2?.hint || 'enable the Smart widget custom feature in SimplyBook for native package checkout.');
+            ? (' Public REST API v2 (packages) verified via ' + (data.publicV2.keySource === 'widget_api_key' ? 'Smart Widget API Key' : 'API Key') + '.' + procs)
+            : (' Warning: Public REST API v2 returned: ' + (data.publicV2?.error || 'unavailable') + ' — ' + (data.publicV2?.hint || 'save your Smart Widget API Key in App Settings.'));
           showAlert(data.publicV2?.ok ? 'ok' : 'err', 'SimplyBook JSON-RPC verified for ' + data.companyLogin + '.' + v2Note);
         } else {
           showAlert('err', data.error || 'SimplyBook.me connection test failed.');
@@ -485,7 +504,7 @@ function renderSettingsPage(shop) {
         showAlert('err', 'Connection test error: ' + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Test Saved SimplyBook Connection';
+        btn.textContent = 'Test Saved SimplyBook Connection (JSON-RPC + Public REST v2)';
       }
     });
 
