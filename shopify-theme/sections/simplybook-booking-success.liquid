@@ -1,0 +1,629 @@
+{% comment %}
+  SimplyBook Booking Success Page Section
+  Standalone, reusable Shopify theme section for consultation & package confirmation pages.
+  Matches the MAPI confirmation card design with full Theme Editor customization.
+{% endcomment %}
+
+{%- assign s = section.settings -%}
+
+<style>
+  #sb-success-{{ section.id }} {
+    background-color: {{ s.page_bg_color }};
+    padding: {{ s.padding_top_desktop }}px 20px {{ s.padding_bottom_desktop }}px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: {{ s.min_height_desktop }}px;
+    box-sizing: border-box;
+    font-family: inherit;
+  }
+
+  #sb-success-{{ section.id }} * {
+    box-sizing: border-box;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-card {
+    width: 100%;
+    max-width: {{ s.card_max_width }}px;
+    background-color: {{ s.card_bg_color }};
+    border-radius: {{ s.card_border_radius }}px;
+    padding: {{ s.card_padding_y }}px {{ s.card_padding_x }}px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    {% if s.show_card_border %}
+      border: 1px solid {{ s.card_border_color }};
+    {% endif %}
+    {% if s.show_card_shadow %}
+      box-shadow: 0 12px 32px rgba(66, 52, 48, 0.06);
+    {% endif %}
+  }
+
+  #sb-success-{{ section.id }} .sb-success-icon {
+    width: {{ s.icon_size }}px;
+    height: {{ s.icon_size }}px;
+    margin-bottom: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: {{ s.icon_color }};
+    flex-shrink: 0;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-icon svg,
+  #sb-success-{{ section.id }} .sb-success-icon img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-heading {
+    margin: 0 0 14px;
+    color: {{ s.heading_color }};
+    font-size: {{ s.heading_size_desktop }}px;
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-message {
+    margin: 0 auto 30px;
+    max-width: {{ s.message_max_width }}px;
+    color: {{ s.text_color }};
+    font-size: {{ s.text_size_desktop }}px;
+    line-height: 1.65;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-message p {
+    margin: 0;
+    color: inherit;
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-message p + p {
+    margin-top: 8px;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-ref {
+    display: none;
+    margin: -14px 0 26px;
+    padding: 7px 16px;
+    border-radius: 999px;
+    background-color: rgba(66, 52, 48, 0.06);
+    color: {{ s.heading_color }};
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-ref.is-visible {
+    display: inline-block;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 13px 28px;
+    min-width: 170px;
+    background-color: {{ s.button_bg_color }};
+    color: {{ s.button_text_color }};
+    border: 1px solid {{ s.button_bg_color }};
+    border-radius: {{ s.button_border_radius }}px;
+    font-size: {{ s.button_font_size }}px;
+    font-weight: 600;
+    line-height: 1.2;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-btn:hover {
+    background-color: {{ s.button_hover_bg_color }};
+    border-color: {{ s.button_hover_bg_color }};
+    color: {{ s.button_text_color }};
+    transform: translateY(-1px);
+  }
+
+  #sb-success-{{ section.id }} .sb-success-btn:focus-visible {
+    outline: 2px solid {{ s.icon_color }};
+    outline-offset: 3px;
+  }
+
+  #sb-success-{{ section.id }} .sb-success-btn--secondary {
+    background-color: transparent;
+    color: {{ s.button_bg_color }};
+    border-color: {{ s.button_bg_color }};
+  }
+
+  #sb-success-{{ section.id }} .sb-success-btn--secondary:hover {
+    background-color: rgba(66, 52, 48, 0.08);
+    color: {{ s.button_bg_color }};
+    border-color: {{ s.button_bg_color }};
+  }
+
+  @media screen and (max-width: 749px) {
+    #sb-success-{{ section.id }} {
+      padding: {{ s.padding_top_mobile }}px 16px {{ s.padding_bottom_mobile }}px;
+      min-height: {{ s.min_height_mobile }}px;
+    }
+
+    #sb-success-{{ section.id }} .sb-success-card {
+      padding: 40px 22px;
+      border-radius: 16px;
+    }
+
+    #sb-success-{{ section.id }} .sb-success-heading {
+      font-size: {{ s.heading_size_mobile }}px;
+    }
+
+    #sb-success-{{ section.id }} .sb-success-message {
+      font-size: {{ s.text_size_mobile }}px;
+      margin-bottom: 24px;
+    }
+
+    #sb-success-{{ section.id }} .sb-success-btn {
+      width: 100%;
+      max-width: 260px;
+    }
+  }
+</style>
+
+<section
+  id="sb-success-{{ section.id }}"
+  class="sb-success-section"
+  data-section-id="{{ section.id }}"
+  data-show-ref="{{ s.show_booking_reference }}"
+  data-ref-prefix="{{ s.reference_label | escape }}"
+  data-package-heading="{{ s.package_heading | escape }}"
+  data-package-message="{{ s.package_message | escape }}"
+  data-pending-heading="{{ s.pending_heading | escape }}"
+  data-pending-message="{{ s.pending_message | escape }}"
+>
+  <div class="sb-success-card" role="status" aria-live="polite">
+    <div class="sb-success-icon" aria-hidden="true">
+      {% if s.custom_icon != blank %}
+        {{ s.custom_icon | image_url: width: 160 | image_tag: alt: '', loading: 'eager' }}
+      {% else %}
+        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path
+            d="M32 6.5L38.4 10.6L46 10.4L49.4 17.2L56 21L55.6 28.6L59.5 35.1L55.6 41.6L56 49.2L49.4 53L46 59.8L38.4 59.6L32 63.5L25.6 59.6L18 59.8L14.6 53L8 49.2L8.4 41.6L4.5 35.1L8.4 28.6L8 21L14.6 17.2L18 10.4L25.6 10.6L32 6.5Z"
+            stroke="currentColor"
+            stroke-width="4.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M22.5 35.2L29.2 41.8L42.2 27.6"
+            stroke="currentColor"
+            stroke-width="4.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      {% endif %}
+    </div>
+
+    <h1 class="sb-success-heading" data-sb-success-heading>
+      {{ s.heading | escape }}
+    </h1>
+
+    <div class="sb-success-message" data-sb-success-message>
+      {{ s.message }}
+    </div>
+
+    <div class="sb-success-ref" data-sb-success-ref></div>
+
+    <div class="sb-success-actions">
+      {% if s.button_label != blank %}
+        <a
+          href="{{ s.button_url | default: routes.root_url }}"
+          class="sb-success-btn"
+        >
+          {{ s.button_label | escape }}
+        </a>
+      {% endif %}
+
+      {% if s.secondary_button_label != blank and s.secondary_button_url != blank %}
+        <a
+          href="{{ s.secondary_button_url }}"
+          class="sb-success-btn sb-success-btn--secondary"
+        >
+          {{ s.secondary_button_label | escape }}
+        </a>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+<script>
+  (function () {
+    const root = document.getElementById('sb-success-{{ section.id }}');
+    if (!root) return;
+
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const flowType = (params.get('type') || '').toLowerCase().trim();
+      const paymentStatus = (params.get('payment_status') || '').toLowerCase().trim();
+      const bookingCode = (params.get('booking_code') || params.get('booking_id') || params.get('purchase_id') || '').trim();
+
+      const headingEl = root.querySelector('[data-sb-success-heading]');
+      const messageEl = root.querySelector('[data-sb-success-message]');
+      const refEl = root.querySelector('[data-sb-success-ref]');
+
+      if (paymentStatus === 'pending') {
+        const pHeading = (root.dataset.pendingHeading || '').trim();
+        const pMessage = (root.dataset.pendingMessage || '').trim();
+        if (pHeading && headingEl) headingEl.textContent = pHeading;
+        if (pMessage && messageEl) messageEl.textContent = pMessage;
+      } else if (flowType === 'package') {
+        const pkgHeading = (root.dataset.packageHeading || '').trim();
+        const pkgMessage = (root.dataset.packageMessage || '').trim();
+        if (pkgHeading && headingEl) headingEl.textContent = pkgHeading;
+        if (pkgMessage && messageEl) messageEl.textContent = pkgMessage;
+      }
+
+      if (root.dataset.showRef === 'true' && bookingCode && refEl) {
+        const prefix = (root.dataset.refPrefix || 'Reference').trim();
+        refEl.textContent = prefix + ': ' + bookingCode;
+        refEl.classList.add('is-visible');
+      }
+    } catch (e) {
+      /* Preserve server-rendered default content */
+    }
+  })();
+</script>
+
+{% schema %}
+{
+  "name": "SimplyBook Success",
+  "tag": "div",
+  "class": "simplybook-booking-success-wrapper",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Confirmation Content"
+    },
+    {
+      "type": "image_picker",
+      "id": "custom_icon",
+      "label": "Custom Icon (optional)",
+      "info": "Leave blank to use the built-in checkmark badge icon."
+    },
+    {
+      "type": "text",
+      "id": "heading",
+      "label": "Heading",
+      "default": "Booking Confirmed!"
+    },
+    {
+      "type": "richtext",
+      "id": "message",
+      "label": "Confirmation Message",
+      "default": "<p>Your booking has been confirmed. A confirmation message will be sent to your registered Email ID / Contact Number.</p>"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_booking_reference",
+      "label": "Show booking / order reference from URL",
+      "default": false,
+      "info": "Optionally displays the booking code or package purchase ID returned in the page URL."
+    },
+    {
+      "type": "text",
+      "id": "reference_label",
+      "label": "Reference Label",
+      "default": "Booking Reference"
+    },
+    {
+      "type": "header",
+      "content": "Optional Package & Pending Overrides"
+    },
+    {
+      "type": "text",
+      "id": "package_heading",
+      "label": "Package Purchase Heading (optional)",
+      "default": "Package Confirmed!",
+      "info": "Shown automatically when the URL includes ?type=package. Leave blank to reuse the main heading."
+    },
+    {
+      "type": "textarea",
+      "id": "package_message",
+      "label": "Package Purchase Message (optional)",
+      "default": "Your wellness program has been confirmed. A confirmation email with your consultation booking links will be sent to your registered Email ID.",
+      "info": "Shown automatically when the URL includes ?type=package. Leave blank to reuse the main message."
+    },
+    {
+      "type": "text",
+      "id": "pending_heading",
+      "label": "Pending Payment Heading (optional)",
+      "default": "Payment Processing",
+      "info": "Shown if the payment provider returns ?payment_status=pending."
+    },
+    {
+      "type": "textarea",
+      "id": "pending_message",
+      "label": "Pending Payment Message (optional)",
+      "default": "Your payment is currently being processed. You will receive a confirmation message as soon as it clears."
+    },
+    {
+      "type": "header",
+      "content": "Buttons"
+    },
+    {
+      "type": "text",
+      "id": "button_label",
+      "label": "Primary Button Label",
+      "default": "Return to Home"
+    },
+    {
+      "type": "url",
+      "id": "button_url",
+      "label": "Primary Button Link",
+      "info": "Defaults to the store homepage if left blank."
+    },
+    {
+      "type": "text",
+      "id": "secondary_button_label",
+      "label": "Secondary Button Label (optional)"
+    },
+    {
+      "type": "url",
+      "id": "secondary_button_url",
+      "label": "Secondary Button Link (optional)"
+    },
+    {
+      "type": "header",
+      "content": "Colors"
+    },
+    {
+      "type": "color",
+      "id": "page_bg_color",
+      "label": "Section Background Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "card_bg_color",
+      "label": "Card Background Color",
+      "default": "#fcf6ee"
+    },
+    {
+      "type": "color",
+      "id": "icon_color",
+      "label": "Checkmark Icon Color",
+      "default": "#5c7726"
+    },
+    {
+      "type": "color",
+      "id": "heading_color",
+      "label": "Heading Color",
+      "default": "#3b2c26"
+    },
+    {
+      "type": "color",
+      "id": "text_color",
+      "label": "Message Text Color",
+      "default": "#6e625c"
+    },
+    {
+      "type": "color",
+      "id": "button_bg_color",
+      "label": "Button Background Color",
+      "default": "#423430"
+    },
+    {
+      "type": "color",
+      "id": "button_hover_bg_color",
+      "label": "Button Hover Background Color",
+      "default": "#2d221f"
+    },
+    {
+      "type": "color",
+      "id": "button_text_color",
+      "label": "Button Text Color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_card_border",
+      "label": "Show subtle card border",
+      "default": false
+    },
+    {
+      "type": "color",
+      "id": "card_border_color",
+      "label": "Card Border Color",
+      "default": "#efe3d3"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_card_shadow",
+      "label": "Show subtle card shadow",
+      "default": false
+    },
+    {
+      "type": "header",
+      "content": "Layout & Typography"
+    },
+    {
+      "type": "range",
+      "id": "card_max_width",
+      "label": "Card Max Width (px)",
+      "min": 420,
+      "max": 900,
+      "step": 20,
+      "default": 660
+    },
+    {
+      "type": "range",
+      "id": "card_border_radius",
+      "label": "Card Corner Radius (px)",
+      "min": 0,
+      "max": 36,
+      "step": 2,
+      "default": 20
+    },
+    {
+      "type": "range",
+      "id": "card_padding_y",
+      "label": "Card Vertical Padding (px)",
+      "min": 28,
+      "max": 96,
+      "step": 4,
+      "default": 60
+    },
+    {
+      "type": "range",
+      "id": "card_padding_x",
+      "label": "Card Horizontal Padding (px)",
+      "min": 20,
+      "max": 80,
+      "step": 4,
+      "default": 44
+    },
+    {
+      "type": "range",
+      "id": "icon_size",
+      "label": "Icon Size (px)",
+      "min": 40,
+      "max": 96,
+      "step": 4,
+      "default": 68
+    },
+    {
+      "type": "range",
+      "id": "heading_size_desktop",
+      "label": "Heading Size — Desktop (px)",
+      "min": 24,
+      "max": 52,
+      "step": 2,
+      "default": 36
+    },
+    {
+      "type": "range",
+      "id": "heading_size_mobile",
+      "label": "Heading Size — Mobile (px)",
+      "min": 20,
+      "max": 38,
+      "step": 2,
+      "default": 28
+    },
+    {
+      "type": "range",
+      "id": "text_size_desktop",
+      "label": "Message Size — Desktop (px)",
+      "min": 13,
+      "max": 22,
+      "step": 1,
+      "default": 16
+    },
+    {
+      "type": "range",
+      "id": "text_size_mobile",
+      "label": "Message Size — Mobile (px)",
+      "min": 13,
+      "max": 20,
+      "step": 1,
+      "default": 15
+    },
+    {
+      "type": "range",
+      "id": "message_max_width",
+      "label": "Message Max Width (px)",
+      "min": 320,
+      "max": 680,
+      "step": 20,
+      "default": 520
+    },
+    {
+      "type": "range",
+      "id": "button_border_radius",
+      "label": "Button Corner Radius (px)",
+      "min": 0,
+      "max": 30,
+      "step": 2,
+      "default": 10
+    },
+    {
+      "type": "range",
+      "id": "button_font_size",
+      "label": "Button Font Size (px)",
+      "min": 13,
+      "max": 20,
+      "step": 1,
+      "default": 16
+    },
+    {
+      "type": "range",
+      "id": "padding_top_desktop",
+      "label": "Top Spacing — Desktop (px)",
+      "min": 20,
+      "max": 160,
+      "step": 10,
+      "default": 80
+    },
+    {
+      "type": "range",
+      "id": "padding_bottom_desktop",
+      "label": "Bottom Spacing — Desktop (px)",
+      "min": 20,
+      "max": 160,
+      "step": 10,
+      "default": 80
+    },
+    {
+      "type": "range",
+      "id": "min_height_desktop",
+      "label": "Minimum Height — Desktop (px)",
+      "min": 240,
+      "max": 720,
+      "step": 20,
+      "default": 480
+    },
+    {
+      "type": "range",
+      "id": "padding_top_mobile",
+      "label": "Top Spacing — Mobile (px)",
+      "min": 16,
+      "max": 100,
+      "step": 4,
+      "default": 48
+    },
+    {
+      "type": "range",
+      "id": "padding_bottom_mobile",
+      "label": "Bottom Spacing — Mobile (px)",
+      "min": 16,
+      "max": 100,
+      "step": 4,
+      "default": 48
+    },
+    {
+      "type": "range",
+      "id": "min_height_mobile",
+      "label": "Minimum Height — Mobile (px)",
+      "min": 200,
+      "max": 560,
+      "step": 20,
+      "default": 360
+    }
+  ],
+  "presets": [
+    {
+      "name": "SimplyBook Success"
+    }
+  ]
+}
+{% endschema %}

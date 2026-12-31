@@ -1053,13 +1053,61 @@ async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invo
 }
 
 /**
- * Finds all active, usable, non-expired SimplyBook package instances owned by the
- * authenticated client that include `serviceId` with remaining credits > 0.
- * Queries SimplyBook NATIVELY via `GET /public/packages/instances` (single source of truth).
+ * Queries SimplyBook's exact native invoice-scoped package eligibility endpoint:
+ * `GET /public/packages/instances?invoice_id={invoiceId}` (identical to SimplyBook's
+ * own v2 PackagePlugin). SimplyBook's server enforces all native rules (start date,
+ * expiry date, status, service match, remaining credits) against the actual booking invoice.
  */
-async function fetchClientEligiblePackagesForService(storeConfig, clientPublicV2Token, serviceId, todayInStore = null) {
+async function fetchEligiblePackagesForInvoice(storeConfig, clientPublicV2Token, invoiceId, serviceId = null) {
+    if (!clientPublicV2Token || !invoiceId) return [];
+    const targetSvc = serviceId ? String(serviceId).trim() : '';
+
+    const instances = await fetchNativeClientPackageInstances(storeConfig, clientPublicV2Token, {
+        invoiceId
+    });
+    if (!instances.length) return [];
+
+    const eligible = [];
+    for (const inst of instances) {
+        if (inst.isUsed) continue;
+        const credit = targetSvc
+            ? (inst.credits || []).find((c) => String(c.serviceId) === targetSvc)
+            : (inst.credits || []).find((c) => Number(c.remainingQty || 0) > 0);
+        if (!credit || credit.remainingQty <= 0) continue;
+
+        eligible.push({
+            packageInstanceId: inst.instanceId,
+            packageId: inst.packageId,
+            packageName: inst.packageName || 'Wellness Package',
+            startDate: inst.periodStart,
+            expiryDate: inst.periodEnd,
+            status: inst.status,
+            serviceId: credit.serviceId,
+            serviceName: credit.serviceName,
+            serviceDuration: credit.serviceDuration ?? null,
+            totalCredits: credit.totalQty,
+            usedCredits: credit.usedQty,
+            remainingCredits: credit.remainingQty,
+            allCredits: inst.credits
+        });
+    }
+
+    return eligible;
+}
+
+/**
+ * Finds active, usable SimplyBook package instances owned by the authenticated client
+ * that include `serviceId` with remaining credits > 0.
+ * When `invoiceId` is provided, delegates directly to SimplyBook's native server-side
+ * eligibility endpoint `GET /public/packages/instances?invoice_id={invoiceId}`.
+ */
+async function fetchClientEligiblePackagesForService(storeConfig, clientPublicV2Token, serviceId, todayInStore = null, { invoiceId = null } = {}) {
     const targetSvc = String(serviceId || '').trim();
     if (!targetSvc || !clientPublicV2Token) return [];
+
+    if (invoiceId) {
+        return fetchEligiblePackagesForInvoice(storeConfig, clientPublicV2Token, invoiceId, targetSvc);
+    }
 
     const instances = await fetchNativeClientPackageInstances(storeConfig, clientPublicV2Token);
     if (!instances.length) return [];
@@ -1271,18 +1319,31 @@ async function cancelSimplyBookBookingBestEffort(storeConfig, { bookingId, clien
  * - `instance.package.services` = original package service quantities
  * - `instance.services` = REMAINING ("rest of") services in this package instance!
  */
+function toServiceArray(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object') {
+        return Object.entries(raw).map(([k, v]) => {
+            if (v && typeof v === 'object') {
+                return { service_id: v.service_id ?? v.serviceId ?? v.id ?? k, ...v };
+            }
+            return { service_id: k, qty: Number(v ?? 0) };
+        });
+    }
+    return [];
+}
+
 function normalizeNativePackageInstance(inst, fallbackIncludedServices = []) {
     if (!inst || typeof inst !== 'object') return null;
 
-    const origServices = Array.isArray(inst.package?.services) && inst.package.services.length
-        ? inst.package.services
-        : fallbackIncludedServices;
-    const restServices = Array.isArray(inst.services) ? inst.services : [];
+    const rawOrig = toServiceArray(inst.package?.services);
+    const origServices = rawOrig.length ? rawOrig : fallbackIncludedServices;
+    const hasRestField = inst.services !== undefined && inst.services !== null;
+    const restServices = toServiceArray(inst.services);
 
     const restByServiceId = {};
     for (const rs of restServices) {
         if (!rs) continue;
-        const sid = String(rs.service_id ?? rs.serviceId ?? '');
+        const sid = String(rs.service_id ?? rs.serviceId ?? rs.id ?? '').trim();
         if (sid) restByServiceId[sid] = Math.max(0, Number(rs.qty ?? 0));
     }
 
@@ -1291,25 +1352,26 @@ function normalizeNativePackageInstance(inst, fallbackIncludedServices = []) {
         if (fs?.serviceId && fs?.duration) durationBySvcId[String(fs.serviceId)] = Number(fs.duration);
     }
 
+    const isUsed = Boolean(inst.is_used);
     const credits = [];
     const seen = new Set();
 
     for (const os of origServices) {
         if (!os) continue;
-        const sid = String(os.service_id ?? os.serviceId ?? '');
+        const sid = String(os.service_id ?? os.serviceId ?? os.id ?? '').trim();
         if (!sid || seen.has(sid)) continue;
         seen.add(sid);
 
         const totalQty = Math.max(0, Number(os.qty ?? os.totalQty ?? 1));
         const remainingQty = Object.prototype.hasOwnProperty.call(restByServiceId, sid)
             ? Math.min(totalQty, restByServiceId[sid])
-            : (inst.is_used ? 0 : 0);
+            : (hasRestField ? 0 : (isUsed ? 0 : totalQty));
         const usedQty = Math.max(0, totalQty - remainingQty);
         const dur = os.service?.duration ?? os.duration ?? durationBySvcId[sid] ?? null;
 
         credits.push({
             serviceId: sid,
-            serviceName: String(os.name || os.serviceName || `Service #${sid}`).trim(),
+            serviceName: String(os.name || os.service?.name || os.serviceName || `Service #${sid}`).trim(),
             serviceDuration: dur !== null && dur !== undefined && Number.isFinite(Number(dur)) ? Number(dur) : null,
             totalQty,
             usedQty,
@@ -1319,19 +1381,24 @@ function normalizeNativePackageInstance(inst, fallbackIncludedServices = []) {
 
     // Include any remaining service returned by SimplyBook not present in origServices
     for (const rs of restServices) {
-        const sid = String(rs?.service_id ?? '');
+        const sid = String(rs?.service_id ?? rs?.serviceId ?? rs?.id ?? '').trim();
         if (!sid || seen.has(sid)) continue;
         seen.add(sid);
         const rem = Math.max(0, Number(rs.qty ?? 0));
         credits.push({
             serviceId: sid,
-            serviceName: String(rs.name || `Service #${sid}`).trim(),
+            serviceName: String(rs.name || rs.service?.name || `Service #${sid}`).trim(),
             serviceDuration: durationBySvcId[sid] ?? null,
             totalQty: rem,
             usedQty: 0,
             remainingQty: rem
         });
     }
+
+    const rawStatus = String(inst.status || '').trim().toLowerCase();
+    const isInactiveStatus = ['cancelled', 'canceled', 'expired', 'inactive', 'deleted'].includes(rawStatus);
+    const hasExplicitCanBeUsed = inst.can_be_used !== undefined && inst.can_be_used !== null;
+    const canBeUsed = hasExplicitCanBeUsed ? Boolean(inst.can_be_used) : (!isUsed && !isInactiveStatus);
 
     return {
         instanceId: String(inst.id),
@@ -1341,9 +1408,9 @@ function normalizeNativePackageInstance(inst, fallbackIncludedServices = []) {
         created: inst.created || null,
         periodStart: inst.period_start ? String(inst.period_start).slice(0, 10) : null,
         periodEnd: inst.period_end ? String(inst.period_end).slice(0, 10) : null,
-        status: String(inst.status || (inst.can_be_used ? 'active' : 'inactive')).toLowerCase(),
-        canBeUsed: Boolean(inst.can_be_used),
-        isUsed: Boolean(inst.is_used),
+        status: rawStatus || (canBeUsed ? 'active' : 'inactive'),
+        canBeUsed,
+        isUsed,
         countUsed: Number(inst.count_used_package_instance ?? 0),
         credits
     };
@@ -1673,6 +1740,129 @@ async function redeemNativePackageBooking(storeConfig, clientPublicV2Token, {
         serviceName: createdBooking.service?.name || '',
         serviceDuration: createdBooking.duration ? Number(createdBooking.duration) : null,
         providerName: createdBooking.provider?.name || '',
+        refreshedInstance
+    };
+}
+
+/**
+ * Applies a native SimplyBook package instance directly to an EXISTING consultation
+ * `new` invoice (`POST /public/invoice/package/id/{invoiceId}`) and settles the $0.00
+ * balance natively — ZERO duplicate bookings or invoices (exact SimplyBook PackagePlugin flow!).
+ */
+async function applyPackageToExistingSimplyBookInvoice(storeConfig, clientPublicV2Token, {
+    purchase = null,
+    invoiceId,
+    packageInstanceId
+}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Please sign in to your account to book using your package.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
+    }
+    if (!invoiceId || !packageInstanceId) {
+        const err = new Error('Missing invoice ID or package instance ID.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const headers = buildPublicV2Headers(company, clientPublicV2Token);
+    let appliedInvoice = null;
+    let applyErr = null;
+
+    try {
+        const pkgRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/package/id/${encodeURIComponent(invoiceId)}`,
+            { package_instance_id: Number(packageInstanceId) || packageInstanceId },
+            { headers, timeout: 12000 }
+        );
+        appliedInvoice = pkgRes.data;
+    } catch (err) {
+        applyErr = err;
+        try {
+            const adminAuth = await getSimplyBookAdminV2Token(storeConfig);
+            if (adminAuth) {
+                const admRes = await axios.post(
+                    `${SIMPLYBOOK_REST_V2_URL}/admin/invoices/${encodeURIComponent(invoiceId)}/package`,
+                    { package_instance_id: Number(packageInstanceId) || packageInstanceId },
+                    { headers: adminAuth.headers, timeout: 12000 }
+                );
+                appliedInvoice = admRes.data;
+                applyErr = null;
+            }
+        } catch (admErr) {
+            applyErr = admErr;
+        }
+    }
+
+    if (!appliedInvoice) {
+        const wrapped = new Error(extractApiError(applyErr, 'Your package could not be applied to this appointment in SimplyBook'));
+        wrapped.statusCode = applyErr?.response?.status === 401 ? 401 : 403;
+        wrapped.code = applyErr?.response?.status === 401 ? 'CLIENT_AUTH_REQUIRED' : 'PACKAGE_APPLY_FAILED';
+        throw wrapped;
+    }
+
+    const remainingDue = Number(appliedInvoice.amount ?? 0);
+    if (Number.isFinite(remainingDue) && remainingDue > 0.001) {
+        await axios.delete(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/package/id/${encodeURIComponent(invoiceId)}/instance-id/${encodeURIComponent(packageInstanceId)}`,
+            { headers, timeout: 8000 }
+        ).catch(() => {});
+        const err = new Error(`This package did not cover the full appointment fee (remaining due: ${appliedInvoice.currency || 'USD'} ${remainingDue.toFixed(2)}).`);
+        err.statusCode = 422;
+        err.code = 'PACKAGE_DID_NOT_COVER_FULL_AMOUNT';
+        throw err;
+    }
+
+    let confirmed = Boolean(appliedInvoice.status === 'paid' || appliedInvoice.payment_received === true);
+    if (!confirmed) {
+        const settled = await initiateSimplyBookFreeInvoicePayment(storeConfig, clientPublicV2Token, invoiceId);
+        if (settled.paid) {
+            confirmed = true;
+            if (settled.rawInvoice) appliedInvoice = settled.rawInvoice;
+        }
+    }
+
+    if (!confirmed && hasSimplyBookAdminV2Credentials(storeConfig)) {
+        const adm = await acceptSimplyBookInvoicePayment(storeConfig, invoiceId, { paymentProvider: 'free' });
+        if (adm.synced && adm.paidInvoice) {
+            confirmed = true;
+            appliedInvoice = adm.paidInvoice;
+        }
+    }
+
+    if (!confirmed) {
+        const err = new Error('SimplyBook applied the package credit ($0.00 due) but could not confirm the invoice automatically. Please try again.');
+        err.statusCode = 502;
+        err.code = 'PACKAGE_CONFIRM_FAILED';
+        throw err;
+    }
+
+    const rawWithDetails = await getSimplyBookPublicInvoice(
+        storeConfig,
+        clientPublicV2Token,
+        invoiceId,
+        'lines.bookings.service,lines.bookings.provider'
+    ).catch(() => appliedInvoice);
+    const invSummary = summarizeSimplyBookInvoice(rawWithDetails || appliedInvoice, storeConfig?.currency || 'USD');
+    const firstBk = invSummary?.lines?.[0]?.bookings?.[0] || {};
+    const bookingId = String(invSummary?.primaryBookingId || firstBk.id || invoiceId);
+    const bookingCode = String(invSummary?.primaryBookingCode || firstBk.code || bookingId);
+
+    const refreshedInstance = purchase
+        ? await getLiveNativePackageInstance(storeConfig, clientPublicV2Token, purchase).catch(() => null)
+        : null;
+
+    return {
+        bookingId,
+        bookingCode,
+        bookingInvoiceId: String(invoiceId),
+        confirmed: true,
+        updatedClientToken: clientPublicV2Token,
+        serviceName: firstBk.service?.name || invSummary?.lines?.[0]?.name || '',
+        serviceDuration: firstBk.duration || firstBk.service?.duration ? Number(firstBk.duration || firstBk.service?.duration) : null,
+        providerName: firstBk.provider?.name || '',
         refreshedInstance
     };
 }
@@ -2037,6 +2227,7 @@ module.exports = {
     createNativeConsultationInvoice,
     applyPromotionToSimplyBookInvoice,
     removePromotionFromSimplyBookInvoice,
+    fetchEligiblePackagesForInvoice,
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,
@@ -2046,6 +2237,7 @@ module.exports = {
     fetchNativeClientPackageInstances,
     getLiveNativePackageInstance,
     redeemNativePackageBooking,
+    applyPackageToExistingSimplyBookInvoice,
     fetchLiveSimplyBookPackageState,
     probeSimplyBookAdminCapabilities,
     validatePackageCoupon,

@@ -35,6 +35,7 @@ const {
     createNativeConsultationInvoice,
     applyPromotionToSimplyBookInvoice,
     removePromotionFromSimplyBookInvoice,
+    fetchEligiblePackagesForInvoice,
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,
@@ -43,6 +44,7 @@ const {
     fetchNativeClientPackageInstances,
     getLiveNativePackageInstance,
     redeemNativePackageBooking,
+    applyPackageToExistingSimplyBookInvoice,
     fetchLiveSimplyBookPackageState,
     validatePackageCoupon,
     verifyPackageBookingToken,
@@ -605,13 +607,15 @@ function createPackagesRouter(rpcDeps) {
     });
 
     // 1b. Live Active Package Eligibility Check for Authenticated Customer (Regular Consultation Page!)
+    // When `invoiceId` is passed, queries SimplyBook's exact native `GET /public/packages/instances?invoice_id={invoiceId}`.
     proxyRouter.get('/client/eligible-packages', async (req, res) => {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         try {
             const { shop, storeConfig } = await resolveStoreContext(req);
             const serviceId = String(req.query.serviceId || req.query.service_id || '').trim();
-            if (!serviceId) {
-                return res.status(400).json({ success: false, error: 'Missing serviceId.' });
+            const invoiceId = String(req.query.invoiceId || req.query.invoice_id || '').trim();
+            if (!serviceId && !invoiceId) {
+                return res.status(400).json({ success: false, error: 'Missing serviceId or invoiceId.' });
             }
 
             const clientSession = readClientSession(req, shop);
@@ -630,12 +634,14 @@ function createPackagesRouter(rpcDeps) {
 
             let eligible = [];
             try {
-                eligible = await fetchClientEligiblePackagesForService(
-                    storeConfig,
-                    clientSession.publicV2Token,
-                    serviceId,
-                    todayInStore
-                );
+                eligible = invoiceId
+                    ? await fetchEligiblePackagesForInvoice(storeConfig, clientSession.publicV2Token, invoiceId, serviceId || null)
+                    : await fetchClientEligiblePackagesForService(
+                        storeConfig,
+                        clientSession.publicV2Token,
+                        serviceId,
+                        todayInStore
+                    );
             } catch (err) {
                 console.warn('[Eligible Packages] SimplyBook lookup warning:', err.message);
                 return res.json({
@@ -653,6 +659,7 @@ function createPackagesRouter(rpcDeps) {
                 authenticated: true,
                 hasPublicV2Session: true,
                 creditsSource: 'simplybook_native',
+                eligibilityMode: invoiceId ? 'simplybook_invoice_native' : 'simplybook_client_instances',
                 eligible: eligible.length > 0,
                 packages: eligible
             });
@@ -929,6 +936,13 @@ function createPackagesRouter(rpcDeps) {
                 intakeFields
             });
 
+            // Query SimplyBook's exact native invoice-based package eligibility (`GET /public/packages/instances?invoice_id={id}`)
+            // so SimplyBook's server itself enforces all native package rules for this exact booking date & service!
+            const activeTok = created.updatedClientToken || clientSession.publicV2Token;
+            const eligiblePackages = created.invoice?.id
+                ? await fetchEligiblePackagesForInvoice(storeConfig, activeTok, created.invoice.id, eventId).catch(() => [])
+                : [];
+
             const connectorProviders = getPaymentProvidersStatus(storeConfig);
             const hasConnectorPayment = Boolean(connectorProviders.stripe?.configured || connectorProviders.paypal?.configured);
             const nativeProcs = procsRes.status === 'fulfilled' && Array.isArray(procsRes.value) ? procsRes.value : [];
@@ -947,6 +961,7 @@ function createPackagesRouter(rpcDeps) {
                 invoice: created.invoice,
                 bookingId: created.bookingId,
                 bookingCode: created.bookingCode,
+                eligiblePackages,
                 nativeProcessors: nativeProcs.map((p) => p.name),
                 paymentProviders
             });
@@ -2153,6 +2168,7 @@ function createPackagesRouter(rpcDeps) {
 
             const token = String(req.body?.pkgToken || req.body?.pkg_token || '').trim();
             const requestedInstanceId = String(req.body?.packageInstanceId || req.body?.package_instance_id || '').trim();
+            const existingInvoiceId = String(req.body?.existingInvoiceId || req.body?.invoiceId || '').trim();
 
             if (!token && !requestedInstanceId) {
                 return res.status(400).json({
@@ -2222,14 +2238,20 @@ function createPackagesRouter(rpcDeps) {
 
                 liveInstance = await getLiveNativePackageInstance(storeConfig, clientSession.publicV2Token, purchase);
             } else {
-                // Direct regular-consultation booking using the signed-in client's own SimplyBook package instance
-                const clientInstances = await fetchNativeClientPackageInstances(storeConfig, clientSession.publicV2Token);
+                // Direct regular-consultation booking using the signed-in client's own SimplyBook package instance.
+                // When `existingInvoiceId` is provided, query SimplyBook's native invoice-scoped eligibility
+                // (`GET /public/packages/instances?invoice_id={existingInvoiceId}`) so SimplyBook enforces its own rules!
+                const clientInstances = await fetchNativeClientPackageInstances(storeConfig, clientSession.publicV2Token, {
+                    invoiceId: existingInvoiceId || null
+                });
                 liveInstance = clientInstances.find((i) => String(i.instanceId) === requestedInstanceId) || null;
                 if (!liveInstance) {
                     return res.status(403).json({
                         success: false,
                         code: 'SIMPLYBOOK_PACKAGE_NOT_FOUND',
-                        error: 'Selected package instance was not found on your SimplyBook account.'
+                        error: existingInvoiceId
+                            ? 'This package is not eligible for the selected appointment according to SimplyBook.'
+                            : 'Selected package instance was not found on your SimplyBook account.'
                     });
                 }
 
@@ -2317,7 +2339,7 @@ function createPackagesRouter(rpcDeps) {
                     error: 'No active package instance was found in SimplyBook for this account.'
                 });
             }
-            if (!liveInstance.canBeUsed || liveInstance.isUsed) {
+            if (liveInstance.isUsed || (!existingInvoiceId && !liveInstance.canBeUsed)) {
                 return res.status(403).json({
                     success: false,
                     code: liveInstance.isUsed ? 'NO_CREDITS_REMAINING' : 'PACKAGE_INACTIVE',
@@ -2334,14 +2356,14 @@ function createPackagesRouter(rpcDeps) {
                 await updatePackagePurchase(purchase.id, { status: 'expired' });
                 return res.status(403).json({ success: false, code: 'PACKAGE_EXPIRED', error: `This package expired on ${effectiveExpiry}.` });
             }
-            if (effectiveStart && date < effectiveStart) {
+            if (!existingInvoiceId && effectiveStart && date < effectiveStart) {
                 return res.status(400).json({
                     success: false,
                     code: 'DATE_BEFORE_START',
                     error: `Please choose an appointment date on or after your package start date (${effectiveStart}).`
                 });
             }
-            if (effectiveExpiry && date > effectiveExpiry) {
+            if (!existingInvoiceId && effectiveExpiry && date > effectiveExpiry) {
                 return res.status(400).json({
                     success: false,
                     code: 'DATE_AFTER_EXPIRY',
@@ -2358,60 +2380,79 @@ function createPackagesRouter(rpcDeps) {
                 });
             }
 
-            // Validate SimplyBook intake form fields & live slot availability
-            const [intakeRes, matrixRes, unitsRes, eventsRes] = await Promise.allSettled([
-                callSimplyBook(storeConfig, 'getAdditionalFields', [eventId], true),
-                callSimplyBook(storeConfig, 'getStartTimeMatrix', [date, date, eventId, unitId, 1]),
-                callSimplyBook(storeConfig, 'getUnitList', [], true),
-                callSimplyBook(storeConfig, 'getEventList', [], true)
-            ]);
+            let redeemed;
+            let unitsRes;
+            let eventsRes;
 
-            if (matrixRes.status === 'rejected') throw matrixRes.reason;
+            if (existingInvoiceId) {
+                // REUSE the exact single consultation invoice created on Step 2 -> Step 3 (ZERO duplicate bookings/invoices!)
+                [unitsRes, eventsRes] = await Promise.allSettled([
+                    callSimplyBook(storeConfig, 'getUnitList', [], true),
+                    callSimplyBook(storeConfig, 'getEventList', [], true)
+                ]);
+                redeemed = await applyPackageToExistingSimplyBookInvoice(storeConfig, clientSession.publicV2Token, {
+                    purchase,
+                    invoiceId: existingInvoiceId,
+                    packageInstanceId: liveInstance.instanceId
+                });
+            } else {
+                // Direct pkg_token link redemption (no pre-created invoice): validate intake & live slot, then book + apply package
+                let intakeRes;
+                let matrixRes;
+                [intakeRes, matrixRes, unitsRes, eventsRes] = await Promise.allSettled([
+                    callSimplyBook(storeConfig, 'getAdditionalFields', [eventId], true),
+                    callSimplyBook(storeConfig, 'getStartTimeMatrix', [date, date, eventId, unitId, 1]),
+                    callSimplyBook(storeConfig, 'getUnitList', [], true),
+                    callSimplyBook(storeConfig, 'getEventList', [], true)
+                ]);
 
-            let intakeFields = [];
-            if (intakeRes.status === 'fulfilled') {
-                const raw = intakeRes.value;
-                intakeFields = raw ? (Array.isArray(raw) ? raw : Object.values(raw)) : [];
-            } else if (!isPluginDisabledRpcError(intakeRes.reason)) {
-                return res.status(503).json({ success: false, error: 'Unable to verify intake form fields. Please try again.' });
-            }
+                if (matrixRes.status === 'rejected') throw matrixRes.reason;
 
-            const resolvedFields = resolveDynamicAdditionalFields(
-                req.body?.additionalFields,
-                intakeFields,
-                storeConfig.simplybookCountryFieldHash,
-                ''
-            );
-            const { missing, invalid } = validateRequiredIntakeFields(resolvedFields, intakeFields);
-            if (missing.length > 0) {
-                return res.status(400).json({ success: false, code: 'MISSING_INTAKE_FIELDS', error: `Please complete required intake fields: ${missing.join(', ')}` });
-            }
-            if (invalid.length > 0) {
-                return res.status(400).json({ success: false, code: 'INVALID_INTAKE_FIELDS', error: `Invalid intake form values: ${invalid.join('; ')}` });
-            }
+                let intakeFields = [];
+                if (intakeRes.status === 'fulfilled') {
+                    const raw = intakeRes.value;
+                    intakeFields = raw ? (Array.isArray(raw) ? raw : Object.values(raw)) : [];
+                } else if (!isPluginDisabledRpcError(intakeRes.reason)) {
+                    return res.status(503).json({ success: false, error: 'Unable to verify intake form fields. Please try again.' });
+                }
 
-            const availableTimes = extractSlotTimesForDate(matrixRes.value, date);
-            const normalizedTarget = time.length === 5 ? `${time}:00` : time;
-            const slotOpen = availableTimes.some((s) => String(s) === time || String(s) === normalizedTarget || String(s).slice(0, 5) === time.slice(0, 5));
-            if (!slotOpen) {
-                return res.status(409).json({
-                    success: false,
-                    code: 'SLOT_UNAVAILABLE',
-                    error: 'The selected time slot is no longer available. Please choose another time.'
+                const resolvedFields = resolveDynamicAdditionalFields(
+                    req.body?.additionalFields,
+                    intakeFields,
+                    storeConfig.simplybookCountryFieldHash,
+                    ''
+                );
+                const { missing, invalid } = validateRequiredIntakeFields(resolvedFields, intakeFields);
+                if (missing.length > 0) {
+                    return res.status(400).json({ success: false, code: 'MISSING_INTAKE_FIELDS', error: `Please complete required intake fields: ${missing.join(', ')}` });
+                }
+                if (invalid.length > 0) {
+                    return res.status(400).json({ success: false, code: 'INVALID_INTAKE_FIELDS', error: `Invalid intake form values: ${invalid.join('; ')}` });
+                }
+
+                const availableTimes = extractSlotTimesForDate(matrixRes.value, date);
+                const normalizedTarget = time.length === 5 ? `${time}:00` : time;
+                const slotOpen = availableTimes.some((s) => String(s) === time || String(s) === normalizedTarget || String(s).slice(0, 5) === time.slice(0, 5));
+                if (!slotOpen) {
+                    return res.status(409).json({
+                        success: false,
+                        code: 'SLOT_UNAVAILABLE',
+                        error: 'The selected time slot is no longer available. Please choose another time.'
+                    });
+                }
+
+                // Book & apply native SimplyBook package instance ($0.00 due, SimplyBook natively deducts 1 credit!)
+                redeemed = await redeemNativePackageBooking(storeConfig, clientSession.publicV2Token, {
+                    purchase,
+                    packageInstanceId: liveInstance.instanceId,
+                    serviceId: eventId,
+                    providerId: unitId,
+                    date,
+                    time,
+                    resolvedFields,
+                    intakeFields
                 });
             }
-
-            // Book & apply native SimplyBook package instance ($0.00 due, SimplyBook natively deducts 1 credit!)
-            const redeemed = await redeemNativePackageBooking(storeConfig, clientSession.publicV2Token, {
-                purchase,
-                packageInstanceId: liveInstance.instanceId,
-                serviceId: eventId,
-                providerId: unitId,
-                date,
-                time,
-                resolvedFields,
-                intakeFields
-            });
 
             if (redeemed.updatedClientToken) {
                 await updatePackagePurchase(purchase.id, {
@@ -2465,6 +2506,20 @@ function createPackagesRouter(rpcDeps) {
                 console.warn('[Packages Redeem] Appointment automation warning:', e.message);
             });
 
+            const redirectUrl = storeConfig.bookingSuccessUrl
+                ? appendQueryParam(
+                    appendQueryParam(
+                        appendQueryParam(storeConfig.bookingSuccessUrl, 'booking_code', redeemed.bookingCode || redeemed.bookingId, true),
+                        'payment_status',
+                        'paid',
+                        true
+                    ),
+                    'payment_method',
+                    'package_credit',
+                    true
+                )
+                : null;
+
             return res.json({
                 success: true,
                 provider: 'package_credit',
@@ -2478,6 +2533,7 @@ function createPackagesRouter(rpcDeps) {
                 serviceDuration,
                 providerName,
                 appointmentDate: date,
+                redirectUrl,
                 appointmentTime: time,
                 totalCredits: updatedSvcCredit.totalQty,
                 usedCredits: updatedSvcCredit.usedQty,

@@ -1740,7 +1740,8 @@
       return [];
     }
     try {
-      const url = withClientTokenQuery(`${proxyBase}/client/eligible-packages?serviceId=${encodeURIComponent(state.selectedService.id)}`);
+      const invParam = state.activeInvoice?.id ? `&invoiceId=${encodeURIComponent(state.activeInvoice.id)}` : '';
+      const url = withClientTokenQuery(`${proxyBase}/client/eligible-packages?serviceId=${encodeURIComponent(state.selectedService.id)}${invParam}`);
       const res = await fetch(url, { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
       const json = await parseJsonSafely(res, 'eligible-packages');
       if (json && json.success && Array.isArray(json.packages) && json.packages.length > 0) {
@@ -2617,16 +2618,19 @@
       state.paymentConfig.providers = json.paymentProviders;
       state.paymentConfig.anyConfigured = Boolean(json.paymentProviders.stripe?.configured || json.paymentProviders.paypal?.configured);
     }
+    if (Array.isArray(json.eligiblePackages)) {
+      state.eligiblePackages = json.eligiblePackages;
+      const stillValid = state.selectedEligiblePackage
+        ? json.eligiblePackages.find((p) => String(p.packageInstanceId) === String(state.selectedEligiblePackage.packageInstanceId))
+        : null;
+      state.selectedEligiblePackage = stillValid || json.eligiblePackages[0] || null;
+    }
     applyInvoiceSnapshot(json.invoice);
     return state.activeInvoice;
   }
 
   async function proceedToStep3WithNativeInvoice() {
     if (!state.paymentConfig.nativeInvoiceSupported || state.packageRedemption) {
-      goToStep(3);
-      return;
-    }
-    if (state.selectedEligiblePackage && state.useEligiblePackage) {
       goToStep(3);
       return;
     }
@@ -3286,13 +3290,13 @@
       } catch {}
     }
 
-    // If customer signed in on the regular consultation page, check if they own an active SimplyBook package covering this service!
-    if (!state.packageRedemption && state.selectedService?.id) {
+    // On regular consultation page, proceedToStep3WithNativeInvoice creates the single invoice
+    // and receives SimplyBook's native invoice-scoped eligiblePackages in one step.
+    if (!state.packageRedemption && state.selectedService?.id && !shouldCreateInvoice) {
       const foundPkgs = await refreshEligiblePackagesForSelectedService();
       if (foundPkgs.length > 0 && state.useEligiblePackage) {
         closeAuthModal();
-        if (shouldCreateInvoice && state.step !== 3) goToStep(3);
-        else if (state.step === 3) renderStep3();
+        if (state.step === 3) renderStep3();
         showAlert('ok', `Active package detected: ${foundPkgs[0].packageName} (${foundPkgs[0].remainingCredits} credit${foundPkgs[0].remainingCredits === 1 ? '' : 's'} remaining). Click "Confirm Using Package Credit" to book at $0.00.`);
         return;
       }
@@ -3431,7 +3435,10 @@
       try {
         const pkgBody = state.packageRedemption
           ? { pkgToken: state.packageRedemption.token }
-          : { packageInstanceId: String(state.selectedEligiblePackage.packageInstanceId) };
+          : {
+              packageInstanceId: String(state.selectedEligiblePackage.packageInstanceId),
+              ...(state.activeInvoice?.id ? { existingInvoiceId: String(state.activeInvoice.id) } : {})
+            };
         const res = await fetch(`${proxyBase}/package-booking/redeem`, {
           method: 'POST',
           cache: 'no-store',
@@ -3468,6 +3475,10 @@
         }
 
         clearBookingDraft();
+        if (json.redirectUrl) {
+          window.location.href = json.redirectUrl;
+          return;
+        }
         const pkgLabel = json.packageName || state.packageRedemption?.purchase?.packageName || state.selectedEligiblePackage?.packageName || 'Your Package';
         const totalCred = json.totalCredits ?? state.packageRedemption?.service?.totalCredits ?? state.selectedEligiblePackage?.totalCredits ?? '';
         confirmCardEl.innerHTML = `
