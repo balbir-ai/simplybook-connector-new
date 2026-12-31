@@ -2080,6 +2080,8 @@
     state.selectedProvider = prov;
     state.selectedDate = null;
     state.selectedTime = null;
+    state.appliedPromo = null;
+    if (promoMsgEl) promoMsgEl.hidden = true;
     state.slotsMap = {};
     resetIdempotencyKey();
     slotsHeadingEl.textContent = copy.selectDate;
@@ -2228,6 +2230,8 @@
   async function selectDate(iso) {
     state.selectedDate = iso;
     state.selectedTime = null;
+    state.appliedPromo = null;
+    if (promoMsgEl) promoMsgEl.hidden = true;
     resetIdempotencyKey();
     slotsHeadingEl.textContent = copy.selectTime;
     dateDisplayEl.textContent = formatDateLong(iso);
@@ -2272,7 +2276,13 @@
 
     slotsGridEl.querySelectorAll('[data-sbb-slot]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.selectedTime = btn.getAttribute('data-sbb-slot');
+        const nextTime = btn.getAttribute('data-sbb-slot');
+        if (state.selectedTime !== nextTime) {
+          state.selectedTime = nextTime;
+          state.appliedPromo = null;
+          if (promoMsgEl) promoMsgEl.hidden = true;
+          resetIdempotencyKey();
+        }
         slotsGridEl.querySelectorAll('[data-sbb-slot]').forEach((b) => {
           b.classList.toggle('selected', b.getAttribute('data-sbb-slot') === state.selectedTime);
         });
@@ -2863,7 +2873,10 @@
           promoMsgEl.textContent = (json && json.error) || 'Unable to validate voucher code right now.';
           promoMsgEl.hidden = false;
         } else if (json.discount) {
-          state.appliedPromo = json.discount;
+          state.appliedPromo = {
+            ...json.discount,
+            validationToken: json.promoValidationToken || ''
+          };
           resetIdempotencyKey();
           promoMsgEl.style.color = '#225c1c';
           promoMsgEl.innerHTML = `Promo <strong>${escapeHtml(json.discount.code)}</strong> applied! <button type="button" style="background:none;border:0;color:#9e2412;text-decoration:underline;cursor:pointer;margin-left:6px;" data-sbb-rm-promo>Remove</button>`;
@@ -3234,6 +3247,7 @@
       clientData: state.clientData,
       additionalFields: state.additionalFields,
       couponCode: state.appliedPromo ? state.appliedPromo.code : '',
+      promoValidationToken: state.appliedPromo?.validationToken || '',
       paymentProvider: chosenProvider,
       idempotencyKey: state.idempotencyKey,
       ...(activeTok ? { clientSessionToken: activeTok } : {})

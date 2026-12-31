@@ -711,6 +711,90 @@ function parsePayPalCustomId(customId) {
     }
 }
 
+function issuePromoValidationToken({
+    shop = '',
+    clientEmail = '',
+    serviceId = '',
+    providerId = '',
+    date = '',
+    time = '',
+    count = 1,
+    couponCode = '',
+    evaluation
+}) {
+    if (!evaluation || !evaluation.valid || !serviceId || !providerId || !date || !time || !couponCode) {
+        return null;
+    }
+    return signToken(
+        {
+            kind: 'promo_validated',
+            shop: String(shop || '').trim().toLowerCase(),
+            clientEmail: String(clientEmail || '').trim().toLowerCase(),
+            serviceId: String(serviceId).trim(),
+            providerId: String(providerId).trim(),
+            date: String(date).trim(),
+            time: String(time).trim().slice(0, 5),
+            count: Math.max(1, parseInt(count, 10) || 1),
+            couponCode: String(evaluation.couponCode || couponCode).trim().toUpperCase(),
+            couponTitle: String(evaluation.couponTitle || evaluation.couponCode || couponCode).trim(),
+            source: String(evaluation.source || 'simplybook'),
+            discountType: String(evaluation.discountType || 'fixed'),
+            discountValue: Number(evaluation.discountValue || 0),
+            originalPrice: Number(evaluation.originalPrice || 0),
+            discountAmount: Number(evaluation.discountAmount || 0),
+            finalPrice: Number(evaluation.finalPrice ?? evaluation.finalAmount ?? 0),
+            currency: String(evaluation.currency || 'USD').toUpperCase()
+        },
+        10 * 60 // 10 minutes
+    );
+}
+
+function verifyPromoValidationToken(token, {
+    shop = '',
+    clientEmails = [],
+    serviceId = '',
+    providerId = '',
+    date = '',
+    time = '',
+    count = 1,
+    couponCode = '',
+    originalPrice = 0
+} = {}) {
+    if (!token || typeof token !== 'string') return null;
+    const payload = verifyToken(token.trim());
+    if (!payload || payload.kind !== 'promo_validated') return null;
+
+    const normShop = String(shop || '').trim().toLowerCase();
+    if (payload.shop !== normShop) return null;
+    if (payload.serviceId !== String(serviceId || '').trim()) return null;
+    if (payload.providerId !== String(providerId || '').trim()) return null;
+    if (payload.date !== String(date || '').trim()) return null;
+    if (payload.time !== String(time || '').trim().slice(0, 5)) return null;
+    if (Number(payload.count) !== Math.max(1, parseInt(count, 10) || 1)) return null;
+    if (payload.couponCode !== String(couponCode || '').trim().toUpperCase()) return null;
+    if (Math.abs(Number(payload.originalPrice) - Number(originalPrice)) > 0.01) return null;
+
+    const allowedEmails = (Array.isArray(clientEmails) ? clientEmails : [clientEmails])
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter(Boolean);
+    if (payload.clientEmail && allowedEmails.length > 0 && !allowedEmails.includes(payload.clientEmail)) {
+        return null;
+    }
+
+    return {
+        valid: true,
+        couponCode: payload.couponCode,
+        couponTitle: payload.couponTitle,
+        source: payload.source,
+        discountType: payload.discountType,
+        discountValue: Number(payload.discountValue),
+        originalPrice: Number(payload.originalPrice),
+        discountAmount: Number(payload.discountAmount),
+        finalPrice: Number(payload.finalPrice),
+        currency: payload.currency
+    };
+}
+
 async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailability = true, clientSession = null } = {}) {
     const eventId = body?.eventId !== undefined && body?.eventId !== null ? String(body.eventId).trim() : '';
     const unitId = body?.unitId !== undefined && body?.unitId !== null ? String(body.unitId).trim() : '';
@@ -816,25 +900,43 @@ async function prepareAndValidateBooking(storeConfig, body, { verifySlotAvailabi
     let promoDetails = null;
 
     if (couponCode) {
-        const startDateTime = `${date} ${time.length === 5 ? `${time}:00` : time}`;
-        const evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
-            code: couponCode,
-            targetType: 'consultation',
+        // Reuse server-signed promo validation token from POST /validate-promo when exact slot,
+        // service, provider, client, coupon, and price match — avoids creating a duplicate
+        // temporary SimplyBook preview booking right before final checkout.
+        let evaluation = verifyPromoValidationToken(body?.promoValidationToken, {
+            shop: storeConfig?.shop || '',
+            clientEmails: [clientSession?.email, clientData.email],
             serviceId: eventId,
             providerId: unitId,
-            startDateTime,
+            date,
+            time,
             count,
-            clientData: {
-                name: String(clientData.name).trim(),
-                email: String(clientData.email).trim(),
-                phone: clientData.phone ? String(clientData.phone).trim() : ''
-            },
-            clientPublicV2Token: clientSession?.publicV2Token || null,
-            additionalFields: resolvedAdditionalFields,
-            intakeFields,
-            basePrice: originalPrice,
-            currency: pricing.currency
+            couponCode,
+            originalPrice
         });
+
+        if (!evaluation) {
+            const startDateTime = `${date} ${time.length === 5 ? `${time}:00` : time}`;
+            evaluation = await resolveAndValidateCoupon(storeConfig, callSimplyBook, {
+                code: couponCode,
+                targetType: 'consultation',
+                serviceId: eventId,
+                providerId: unitId,
+                startDateTime,
+                count,
+                clientData: {
+                    name: String(clientData.name).trim(),
+                    email: String(clientData.email).trim(),
+                    phone: clientData.phone ? String(clientData.phone).trim() : ''
+                },
+                clientPublicV2Token: clientSession?.publicV2Token || null,
+                clientHash: clientSession?.clientHash || null,
+                additionalFields: resolvedAdditionalFields,
+                intakeFields,
+                basePrice: originalPrice,
+                currency: pricing.currency
+            });
+        }
         if (!evaluation.valid) {
             const err = new Error(evaluation.error || 'Invalid promo code');
             err.statusCode = evaluation.requireClientAuth ? 401 : 422;
@@ -2410,6 +2512,7 @@ async function handleValidatePromo(req, res) {
             count: 1,
             clientData: clientSession ? { name: clientSession.name, email: clientSession.email, phone: clientSession.phone } : null,
             clientPublicV2Token: clientSession?.publicV2Token || null,
+            clientHash: clientSession?.clientHash || null,
             additionalFields: resolvedAdditionalFields,
             intakeFields,
             basePrice,
@@ -2424,9 +2527,22 @@ async function handleValidatePromo(req, res) {
             });
         }
 
+        const promoValidationToken = issuePromoValidationToken({
+            shop: storeConfig?.shop || shop || '',
+            clientEmail: clientSession?.email || '',
+            serviceId,
+            providerId,
+            date,
+            time,
+            count: 1,
+            couponCode: code,
+            evaluation
+        });
+
         return res.json({
             success: true,
             data: evaluation.raw || null,
+            promoValidationToken: promoValidationToken || undefined,
             discount: {
                 code: evaluation.couponCode || code,
                 title: evaluation.couponTitle || evaluation.couponCode || code,

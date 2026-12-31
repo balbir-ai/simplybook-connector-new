@@ -314,6 +314,7 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
     providerId = null,
     startDateTime = null,
     count = 1,
+    clientHash = null,
     additionalFields = {},
     intakeFields = [],
     basePrice = 0,
@@ -342,8 +343,15 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
     let activeToken = clientPublicV2Token;
     let invoiceId = null;
     let lineId = null;
-    let previewBookingId = null;
+    let previewBookingIds = [];
     let appliedPromoInstanceId = null;
+    let result = null;
+    let cleanupSummary = {
+        bookingsCreated: 0,
+        bookingsCancelled: 0,
+        released: true,
+        cleanupError: null
+    };
 
     try {
         // 1. Create temporary draft 'new' invoice for the authenticated client
@@ -361,7 +369,8 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
         invoiceId = invRes.data?.id ? String(invRes.data.id) : null;
         if (invRes.data?.token) activeToken = invRes.data.token;
         if (!invoiceId) {
-            return { attempted: true, valid: false, error: 'Could not initialize SimplyBook draft invoice for promo validation.' };
+            result = { attempted: true, valid: false, error: 'Could not initialize SimplyBook draft invoice for promo validation.' };
+            return result;
         }
 
         // 2. Attach either the package or consultation line to the draft invoice
@@ -392,6 +401,7 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
                     provider_id: Number(providerId) || providerId,
                     start_datetime: normalizedDt,
                     count: Math.max(1, parseInt(count, 10) || 1),
+                    is_confirmed: false,
                     additional_fields: formatIntakeFieldsForV2(additionalFields, intakeFields),
                     terms: {
                         simplybook_terms: true,
@@ -403,8 +413,14 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
             );
             if (bookRes.data?.token) activeToken = bookRes.data.token;
             const bookingsArr = Array.isArray(bookRes.data?.bookings) ? bookRes.data.bookings : [];
-            const created = bookingsArr[0] || bookRes.data;
-            if (created?.id) previewBookingId = String(created.id);
+            const ids = bookingsArr
+                .map((b) => (b && b.id !== undefined && b.id !== null ? String(b.id).trim() : ''))
+                .filter(Boolean);
+            if (ids.length > 0) {
+                previewBookingIds = ids;
+            } else if (bookRes.data?.id !== undefined && bookRes.data?.id !== null) {
+                previewBookingIds = [String(bookRes.data.id).trim()];
+            }
             if (bookRes.data?.invoice) {
                 prePromoInvoice = bookRes.data.invoice;
             } else {
@@ -435,19 +451,21 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
             const status = promoErr?.response?.status;
             const msg = extractV2PromoError(promoErr, 'Invalid promo code');
             if (status === 401) {
-                return {
+                result = {
                     attempted: true,
                     valid: false,
                     code: 'CLIENT_AUTH_REQUIRED',
                     requireClientAuth: true,
                     error: 'Your session has expired. Please sign in again to validate your promo code.'
                 };
+                return result;
             }
-            return {
+            result = {
                 attempted: true,
                 valid: false,
                 error: msg || 'Invalid promo code'
             };
+            return result;
         }
 
         const promoInst = Array.isArray(promoInv?.promotion_instances) && promoInv.promotion_instances.length
@@ -474,7 +492,7 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
         const resolvedTitle = String(promoDef.name || promoInst?.name || resolvedCode).trim();
         const resolvedCurrency = String(promoInv?.currency || currency || 'USD').toUpperCase();
 
-        return {
+        result = {
             attempted: true,
             valid: true,
             source: 'simplybook_public_v2',
@@ -494,44 +512,150 @@ async function validateCouponViaPublicV2Invoice(storeConfig, clientPublicV2Token
     } catch (err) {
         const status = err?.response?.status;
         if (status === 401) {
-            return {
+            result = {
                 attempted: true,
                 valid: false,
                 code: 'CLIENT_AUTH_REQUIRED',
                 requireClientAuth: true,
                 error: 'Please sign in again to validate your promo code.'
             };
+        } else {
+            result = {
+                attempted: true,
+                valid: false,
+                error: extractV2PromoError(err, 'Unable to validate promo code right now.')
+            };
         }
-        return {
-            attempted: true,
-            valid: false,
-            error: extractV2PromoError(err, 'Unable to validate promo code right now.')
-        };
     } finally {
-        // ALWAYS clean up draft promo, draft line, and any temporary preview booking immediately!
+        // 1. ALWAYS remove applied promo from draft invoice first so coupon usage count is never consumed during preview
         if (invoiceId && appliedPromoInstanceId) {
             await axios.delete(
                 `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}/instance-id/${encodeURIComponent(appliedPromoInstanceId)}`,
                 { headers: makeHeaders(activeToken), timeout: 8000 }
-            ).catch(() => {});
+            ).catch((e) => {
+                console.warn(`[CouponV2:${company}] Failed to remove preview promo instance ${appliedPromoInstanceId}:`, extractV2PromoError(e));
+            });
         }
-        let lineDeleted = false;
-        if (invoiceId && lineId) {
-            try {
-                await axios.delete(
-                    `${SIMPLYBOOK_REST_V2_URL}/public/invoice/line/id/${encodeURIComponent(invoiceId)}`,
-                    { headers: makeHeaders(activeToken), params: { invoice_line_id: Number(lineId) || lineId }, timeout: 8000 }
-                );
-                lineDeleted = true;
-            } catch {}
-        }
-        if (previewBookingId && !lineDeleted) {
+
+        // 2. For consultations: UNCONDITIONALLY cancel every temporary preview booking via DELETE /public/booking/item/id/{id}.
+        //    CRITICAL: NEVER call DELETE /public/invoice/line/id/{id} before cancelling the booking — in SimplyBook,
+        //    removing an invoice line detaches the booking from the unpaid invoice WITHOUT cancelling it, leaving an
+        //    orphaned Active booking that blocks the selected time slot!
+        if (previewBookingIds.length > 0) {
+            cleanupSummary.bookingsCreated = previewBookingIds.length;
+            let cancelledCount = 0;
+            const cancelErrors = [];
+
+            for (const bId of previewBookingIds) {
+                let cancelled = false;
+                const cancelReason = 'Promo code validation preview cleanup';
+
+                try {
+                    const delRes = await axios.delete(
+                        `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(bId)}`,
+                        {
+                            headers: makeHeaders(activeToken),
+                            params: { reason: cancelReason },
+                            timeout: 10000
+                        }
+                    );
+                    const st = String(delRes?.data?.status || '').toLowerCase();
+                    if (!st || st === 'cancelled' || st === 'canceled') {
+                        cancelled = true;
+                    }
+                } catch (delErr) {
+                    const stCode = delErr?.response?.status;
+                    if (stCode === 404) {
+                        cancelled = true;
+                    } else {
+                        // Retry with clientHash query param if available
+                        if (!cancelled && clientHash) {
+                            try {
+                                const retryRes = await axios.delete(
+                                    `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(bId)}`,
+                                    {
+                                        headers: makeHeaders(activeToken),
+                                        params: { reason: cancelReason, hash: String(clientHash) },
+                                        timeout: 10000
+                                    }
+                                );
+                                const st = String(retryRes?.data?.status || '').toLowerCase();
+                                if (!st || st === 'cancelled' || st === 'canceled') {
+                                    cancelled = true;
+                                }
+                            } catch (retryErr) {
+                                if (retryErr?.response?.status === 404) cancelled = true;
+                            }
+                        }
+
+                        // Optional Admin REST v2 fallback if configured on this store
+                        if (!cancelled && storeConfig?.simplybookAdminLogin && storeConfig?.simplybookAdminPassword) {
+                            try {
+                                const adminAuthRes = await axios.post(
+                                    `${SIMPLYBOOK_REST_V2_URL}/admin/auth`,
+                                    {
+                                        company,
+                                        login: String(storeConfig.simplybookAdminLogin).trim(),
+                                        password: String(storeConfig.simplybookAdminPassword).trim()
+                                    },
+                                    { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 8000 }
+                                );
+                                const adminTok = adminAuthRes?.data?.token || adminAuthRes?.data?.access_token;
+                                if (adminTok) {
+                                    await axios.delete(
+                                        `${SIMPLYBOOK_REST_V2_URL}/admin/bookings/${encodeURIComponent(bId)}`,
+                                        { headers: makeHeaders(adminTok), timeout: 10000 }
+                                    );
+                                    cancelled = true;
+                                }
+                            } catch {}
+                        }
+
+                        if (!cancelled) {
+                            const msg = extractV2PromoError(delErr, `HTTP ${stCode || 'error'}`);
+                            cancelErrors.push(`booking ${bId}: ${msg}`);
+                            console.error(`[CouponV2:${company}] CRITICAL: Failed to cancel preview booking ${bId} (HTTP ${stCode}):`, msg);
+                        }
+                    }
+                }
+
+                if (cancelled) cancelledCount += 1;
+            }
+
+            cleanupSummary.bookingsCancelled = cancelledCount;
+            cleanupSummary.released = cancelledCount === previewBookingIds.length;
+            if (cancelErrors.length > 0) {
+                cleanupSummary.cleanupError = cancelErrors.join('; ');
+            }
+        } else if (canTestPackage && invoiceId && lineId) {
+            // 3. For packages (no booking created): delete the temporary package line from the draft invoice
             await axios.delete(
-                `${SIMPLYBOOK_REST_V2_URL}/public/booking/item/id/${encodeURIComponent(previewBookingId)}`,
-                { headers: makeHeaders(activeToken), params: { reason: 'Promo code preview cleanup' }, timeout: 8000 }
+                `${SIMPLYBOOK_REST_V2_URL}/public/invoice/line/id/${encodeURIComponent(invoiceId)}`,
+                { headers: makeHeaders(activeToken), params: { invoice_line_id: Number(lineId) || lineId }, timeout: 8000 }
             ).catch(() => {});
         }
     }
+
+    if (previewBookingIds.length > 0 && !cleanupSummary.released) {
+        return {
+            attempted: true,
+            valid: false,
+            code: 'PREVIEW_RELEASE_FAILED',
+            previewCleanup: cleanupSummary,
+            error: 'Could not release the temporary promo preview reservation in SimplyBook. Please check your cancellation settings or choose another slot.'
+        };
+    }
+
+    if (result) {
+        result.previewCleanup = cleanupSummary;
+        return result;
+    }
+    return {
+        attempted: true,
+        valid: false,
+        previewCleanup: cleanupSummary,
+        error: 'Unable to validate promo code right now.'
+    };
 }
 
 /**
@@ -551,6 +675,7 @@ async function resolveAndValidateCoupon(storeConfig, callSimplyBookRpc, {
     count = 1,
     clientData = null,
     clientPublicV2Token = null,
+    clientHash = null,
     additionalFields = {},
     intakeFields = [],
     basePrice = 0,
@@ -574,6 +699,7 @@ async function resolveAndValidateCoupon(storeConfig, callSimplyBookRpc, {
             providerId,
             startDateTime,
             count,
+            clientHash,
             additionalFields,
             intakeFields,
             basePrice,
