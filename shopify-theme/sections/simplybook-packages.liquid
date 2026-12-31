@@ -352,41 +352,59 @@
     flex-direction: column;
     gap: 6px;
     margin-bottom: 14px;
-    padding: 10px 12px;
+    padding: 11px 14px;
     background: #ffffff;
-    border: 1px solid #ebe4dc;
+    border: 1px solid #e6ddd2;
     border-radius: 12px;
+    transition: border-color 0.2s ease;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-row:focus-within {
+    border-color: #b68448;
   }
   #sb-pkg-{{ sid }} .sbp-start-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
   #sb-pkg-{{ sid }} .sbp-start-row label {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: #423430;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: #5f4f47;
     margin: 0;
+    white-space: nowrap;
+  }
+  #sb-pkg-{{ sid }} .sbp-start-input-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   #sb-pkg-{{ sid }} .sbp-start-input {
-    padding: 6px 10px;
+    padding: 5px 10px;
     border: 1px solid #d9cbb9;
     border-radius: 8px;
-    background: #fdfbf8;
+    background: #faf6f0;
     color: var(--sbp-text-primary, #423430);
-    font-size: 13px;
+    font-size: 13.5px;
+    font-weight: 600;
     font-family: inherit;
-    min-width: 148px;
+    min-width: 146px;
+    cursor: pointer;
   }
   #sb-pkg-{{ sid }} .sbp-start-input:focus {
     outline: none;
     border-color: #b68448;
+    background: #ffffff;
   }
   #sb-pkg-{{ sid }} .sbp-start-range {
     font-size: 12px;
     color: #7d6b61;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
 
   #sb-pkg-{{ sid }} .sbp-card-footer {
@@ -1105,7 +1123,8 @@
   const SIMPLYBOOK_IMG_HOST = 'https://user-api.simplybook.me';
   const proxyBase = (root.dataset.proxyBase || '/apps/booking').replace(/\/$/, '');
   const bookingUrl = root.dataset.bookingUrl || '/pages/booking-appointment';
-  const showStartDate = root.dataset.showStartDate === 'true';
+  // Always display the "Starts from" date selector on package cards (matching native SimplyBook)
+  const showStartDate = true;
   const showIncluded = root.dataset.showIncluded === 'true';
   const openNewTab = root.dataset.openNewTab === 'true';
   const fallbackImage = root.dataset.fallbackImage || '';
@@ -1201,7 +1220,10 @@
         pkgAuth.hasPublicV2Session = false;
         pkgAuth.publicV2Error = null;
         pkgAuth.client = null;
+        coState.activeInvoice = null;
+        coState.appliedCoupon = null;
         renderPkgAuthBar();
+        if (coState.pkg) renderCheckoutModal();
         fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
       });
     } else {
@@ -1264,11 +1286,73 @@
   const coState = {
     pkg: null,
     startDate: '',
+    activeInvoice: null,
     appliedCoupon: null,
     selectedGateway: null,
     isSubmitting: false,
     idempotencyKey: null
   };
+
+  function applyPkgInvoiceSnapshot(inv) {
+    if (!inv || !inv.id) return;
+    coState.activeInvoice = {
+      ...inv,
+      packageId: String(coState.pkg?.id || inv.packageId || ''),
+      startDate: inv.periodStart || coState.startDate || defaultStartDate
+    };
+    if (inv.periodStart && /^\d{4}-\d{2}-\d{2}$/.test(inv.periodStart)) {
+      coState.startDate = inv.periodStart;
+    }
+    if (inv.appliedPromo && inv.appliedPromo.code) {
+      coState.appliedCoupon = {
+        instanceId: inv.appliedPromo.instanceId || '',
+        code: inv.appliedPromo.code,
+        title: inv.appliedPromo.title || inv.appliedPromo.code,
+        discountAmount: Number(inv.discountAmount || inv.appliedPromo.discountAmount || 0).toFixed(2),
+        finalPrice: Number(inv.finalAmount || 0).toFixed(2),
+        currency: inv.currency || coState.pkg?._currency || 'USD'
+      };
+    } else {
+      coState.appliedCoupon = null;
+    }
+  }
+
+  async function ensureNativePackageInvoice() {
+    if (!coState.pkg) return null;
+    const targetStart = coState.startDate || defaultStartDate;
+    if (
+      coState.activeInvoice &&
+      coState.activeInvoice.id &&
+      coState.activeInvoice.packageId === String(coState.pkg.id) &&
+      coState.activeInvoice.startDate === targetStart
+    ) {
+      return coState.activeInvoice;
+    }
+    const activeTok = getActiveClientToken();
+    const res = await fetch(`${proxyBase}/packages/invoice/create`, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        packageId: String(coState.pkg.id),
+        startDate: targetStart,
+        ...(activeTok ? { clientSessionToken: activeTok } : {})
+      })
+    });
+    const json = await parseJsonSafely(res);
+    if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || json.requireClientAuth)) {
+      const authErr = new Error(json.error || 'Please sign in to continue.');
+      authErr.requireClientAuth = true;
+      throw authErr;
+    }
+    if (!res.ok || !json || !json.success || !json.invoice) {
+      throw new Error((json && json.error) || 'Unable to initialize your package order right now.');
+    }
+    applyPkgInvoiceSnapshot(json.invoice);
+    renderCheckoutModal();
+    return coState.activeInvoice;
+  }
 
   function calcExpiryIso(startIso, duration, durationType) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startIso || ''))) return '';
@@ -1412,19 +1496,40 @@
     }
   }
 
+  function formatSimplyBookDateTime(sbStr) {
+    const s = String(sbStr || '').trim();
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+    if (!m) return s;
+    const [, y, mo, d, hh, mm] = m;
+    if (!hh) return `${mo}.${d}.${y}`;
+    let hNum = parseInt(hh, 10);
+    const suffix = hNum >= 12 ? 'PM' : 'AM';
+    hNum = hNum % 12 || 12;
+    return `${mo}.${d}.${y} ${hNum}:${mm} ${suffix}`;
+  }
+
   function renderCheckoutModal() {
     const pkg = coState.pkg;
     if (!pkg) return;
-    const base = Number(pkg._price ?? 0);
-    const tax = Number(pkg._taxAmount ?? 0);
-    const disc = coState.appliedCoupon ? Number(coState.appliedCoupon.discountAmount || 0) : 0;
-    const finalAmt = Math.max(0, Number((base + tax - disc).toFixed(2)));
+    const inv = coState.activeInvoice;
+    const base = inv ? Number(inv.originalPrice ?? pkg._price ?? 0) : Number(pkg._price ?? 0);
+    const tax = inv ? Number(inv.taxAmount ?? pkg._taxAmount ?? 0) : Number(pkg._taxAmount ?? 0);
+    const disc = inv
+      ? Number(inv.discountAmount ?? 0)
+      : (coState.appliedCoupon ? Number(coState.appliedCoupon.discountAmount || 0) : 0);
+    const finalAmt = inv
+      ? Math.max(0, Number(inv.finalAmount ?? (base + tax - disc)))
+      : Math.max(0, Number((base + tax - disc).toFixed(2)));
     const expiry = calcExpiryIso(coState.startDate, pkg.duration, pkg.durationType);
-    const currency = pkg._currency || 'USD';
+    const currency = inv?.currency || pkg._currency || 'USD';
 
     const orderNow = coState.orderOpenedAt || new Date();
-    const dateHtmlParts = [`<div>Date: <strong>${escapeHtml(formatStoreDateTime(orderNow))}</strong></div>`];
-    if (paymentTimeoutMinutes && Number(paymentTimeoutMinutes) > 0) {
+    const dateHtmlParts = [
+      `<div>Date: <strong>${escapeHtml(inv?.datetime ? formatSimplyBookDateTime(inv.datetime) : formatStoreDateTime(orderNow))}</strong></div>`
+    ];
+    if (inv?.dueDatetime) {
+      dateHtmlParts.push(`<div>Due date: <strong>${escapeHtml(formatSimplyBookDateTime(inv.dueDatetime))}</strong></div>`);
+    } else if (paymentTimeoutMinutes && Number(paymentTimeoutMinutes) > 0) {
       const dueDt = new Date(orderNow.getTime() + Number(paymentTimeoutMinutes) * 60 * 1000);
       dateHtmlParts.push(`<div>Due date: <strong>${escapeHtml(formatStoreDateTime(dueDt))}</strong></div>`);
     }
@@ -1466,8 +1571,28 @@
     `;
     const rmCpnBtn = coLines.querySelector('[data-sbp-rm-coupon]');
     if (rmCpnBtn) {
-      rmCpnBtn.addEventListener('click', () => {
-        coState.appliedCoupon = null;
+      rmCpnBtn.addEventListener('click', async () => {
+        if (coState.activeInvoice?.id && coState.appliedCoupon?.instanceId) {
+          const activeTok = getActiveClientToken();
+          try {
+            const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(coState.activeInvoice.id)}/promo/remove`, {
+              method: 'POST',
+              cache: 'no-store',
+              credentials: 'same-origin',
+              headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({
+                instanceId: coState.appliedCoupon.instanceId,
+                ...(activeTok ? { clientSessionToken: activeTok } : {})
+              })
+            });
+            const json = await parseJsonSafely(res);
+            if (res.ok && json && json.success && json.invoice) {
+              applyPkgInvoiceSnapshot(json.invoice);
+            }
+          } catch {}
+        } else {
+          coState.appliedCoupon = null;
+        }
         coCoupon.value = '';
         coCouponMsg.hidden = true;
         coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1533,6 +1658,7 @@
     coState.pkg = pkg;
     coState.startDate = (chosenDate && /^\d{4}-\d{2}-\d{2}$/.test(chosenDate)) ? chosenDate : defaultStartDate;
     coState.orderOpenedAt = new Date();
+    coState.activeInvoice = null;
     coState.appliedCoupon = null;
     coState.isSubmitting = false;
     coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1547,7 +1673,13 @@
     renderCheckoutModal();
     coOverlay.classList.add('active');
     document.body.style.overflow = 'hidden';
-    if (!pkgAuth.checked) refreshPkgClientSession();
+
+    (async () => {
+      if (!pkgAuth.checked) await refreshPkgClientSession();
+      if (pkgAuth.authenticated && pkgAuth.hasPublicV2Session) {
+        try { await ensureNativePackageInvoice(); } catch {}
+      }
+    })();
   }
 
   function closeCheckoutModal() {
@@ -1560,19 +1692,59 @@
 
   coApplyBtn.addEventListener('click', async () => {
     const code = coCoupon.value.trim();
-    if (!code) { coState.appliedCoupon = null; coCouponMsg.hidden = true; renderCheckoutModal(); return; }
+    if (!code) {
+      if (coState.activeInvoice?.id && coState.appliedCoupon?.instanceId) {
+        const activeTok = getActiveClientToken();
+        await fetch(`${proxyBase}/invoice/${encodeURIComponent(coState.activeInvoice.id)}/promo/remove`, {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ instanceId: coState.appliedCoupon.instanceId, ...(activeTok ? { clientSessionToken: activeTok } : {}) })
+        }).then((r) => parseJsonSafely(r)).then((j) => { if (j?.success && j.invoice) applyPkgInvoiceSnapshot(j.invoice); }).catch(() => {});
+      } else {
+        coState.appliedCoupon = null;
+      }
+      coCouponMsg.hidden = true;
+      renderCheckoutModal();
+      return;
+    }
+
+    if (!pkgAuth.checked || !pkgAuth.authenticated || !pkgAuth.hasPublicV2Session) {
+      await refreshPkgClientSession();
+    }
+    if (!pkgAuth.authenticated || !pkgAuth.hasPublicV2Session) {
+      pkgAuth.pendingPromoApply = true;
+      coCouponMsg.style.color = '#7d6b61';
+      coCouponMsg.textContent = 'Please sign in to apply your coupon code.';
+      coCouponMsg.hidden = false;
+      openPkgAuthModal(false);
+      return;
+    }
+
     coApplyBtn.disabled = true;
     try {
+      const inv = await ensureNativePackageInvoice();
       const activeTok = getActiveClientToken();
-      const res = await fetch(`${proxyBase}/packages/validate-coupon`, {
+
+      // If a different coupon was previously applied on this invoice, remove it first
+      if (coState.appliedCoupon?.instanceId && coState.appliedCoupon.code.toUpperCase() !== code.toUpperCase()) {
+        await fetch(`${proxyBase}/invoice/${encodeURIComponent(inv.id)}/promo/remove`, {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ instanceId: coState.appliedCoupon.instanceId, ...(activeTok ? { clientSessionToken: activeTok } : {}) })
+        }).catch(() => {});
+      }
+
+      const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(inv.id)}/promo`, {
         method: 'POST',
         cache: 'no-store',
         credentials: 'same-origin',
         headers: pkgAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           code,
-          packageId: String(coState.pkg.id),
-          startDate: coState.startDate || defaultStartDate,
           ...(activeTok ? { clientSessionToken: activeTok } : {})
         })
       });
@@ -1585,22 +1757,26 @@
         openPkgAuthModal(false);
         return;
       }
-      if (!res.ok || !json || !json.success || !json.discount) {
-        coState.appliedCoupon = null;
+      if (!res.ok || !json || !json.success || !json.invoice) {
         coCouponMsg.style.color = '#9e2412';
         coCouponMsg.textContent = (json && json.error) || 'Invalid coupon code.';
         coCouponMsg.hidden = false;
       } else {
-        coState.appliedCoupon = json.discount;
+        applyPkgInvoiceSnapshot(json.invoice);
         coState.idempotencyKey = `sbp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
         coCouponMsg.style.color = '#20521a';
-        coCouponMsg.textContent = `Coupon ${json.discount.code} applied!`;
+        coCouponMsg.textContent = `Coupon ${coState.appliedCoupon?.code || code} applied!`;
         coCouponMsg.hidden = false;
       }
       renderCheckoutModal();
-    } catch {
+    } catch (err) {
+      if (err.requireClientAuth) {
+        pkgAuth.pendingPromoApply = true;
+        openPkgAuthModal(false);
+        return;
+      }
       coCouponMsg.style.color = '#9e2412';
-      coCouponMsg.textContent = 'Unable to validate coupon right now.';
+      coCouponMsg.textContent = err.message || 'Unable to validate coupon right now.';
       coCouponMsg.hidden = false;
     } finally {
       coApplyBtn.disabled = false;
@@ -1666,6 +1842,8 @@
     }
     if (shouldContinue) {
       await executePackageCheckout({ retriedAfterAuth: true });
+    } else if (coState.pkg && pkgAuth.hasPublicV2Session && !coState.activeInvoice) {
+      try { await ensureNativePackageInvoice(); } catch {}
     }
   }
 
@@ -1744,6 +1922,7 @@
         body: JSON.stringify({
           packageId: String(coState.pkg.id),
           startDate,
+          existingInvoiceId: coState.activeInvoice?.id || '',
           couponCode: coState.appliedCoupon ? coState.appliedCoupon.code : '',
           paymentProvider: gw,
           idempotencyKey: coState.idempotencyKey,
@@ -1767,6 +1946,10 @@
           return;
         }
         throw new Error(json.error || 'Your session could not be verified. Please sign out and sign in again.');
+      }
+      if (json && json.code === 'INVOICE_EXPIRED') {
+        coState.activeInvoice = null;
+        coState.appliedCoupon = null;
       }
       if (!json || !res.ok || !json.success) {
         throw new Error((json && json.error) || 'Unable to start package checkout right now. Please try again.');
@@ -2013,9 +2196,11 @@
         ? `<div class="sbp-start-row">
              <div class="sbp-start-top">
                <label for="sbp-date-{{ sid }}-${idx}">${escapeHtml(labels.startsFrom)}</label>
-               <input id="sbp-date-{{ sid }}-${idx}" type="date" class="sbp-start-input" value="${escapeHtml(defaultStartDate)}" min="${escapeHtml(defaultStartDate)}" data-sbp-start-idx="${idx}" />
+               <div class="sbp-start-input-wrap">
+                 <input id="sbp-date-{{ sid }}-${idx}" type="date" class="sbp-start-input" value="${escapeHtml(defaultStartDate)}" min="${escapeHtml(defaultStartDate)}" aria-label="${escapeHtml(labels.startsFrom)} date for ${escapeHtml(pkg.name)}" data-sbp-start-idx="${idx}" />
+               </div>
              </div>
-             ${defaultStartDate && initExpiry ? `<div class="sbp-start-range" data-sbp-range-idx="${idx}">Valid: ${escapeHtml(formatDisplayDate(defaultStartDate))} – ${escapeHtml(formatDisplayDate(initExpiry))}</div>` : ''}
+             ${defaultStartDate && initExpiry ? `<div class="sbp-start-range"><span>Validity period</span><strong data-sbp-range-idx="${idx}">${escapeHtml(formatDisplayDate(defaultStartDate))} – ${escapeHtml(formatDisplayDate(initExpiry))}</strong></div>` : ''}
            </div>`
         : '';
 
@@ -2070,10 +2255,10 @@
         const idx = Number(inp.getAttribute('data-sbp-start-idx'));
         const pkg = packagesList[idx];
         const rangeEl = trackEl.querySelector(`[data-sbp-range-idx="${idx}"]`);
-        if (pkg && rangeEl && /^\d{4}-\d{2}-\d{2}$/.test(inp.value)) {
+        if (pkg && /^\d{4}-\d{2}-\d{2}$/.test(inp.value)) {
           if (inp.value < defaultStartDate) inp.value = defaultStartDate;
           const exp = calcExpiryIso(inp.value, pkg.duration, pkg.durationType);
-          rangeEl.textContent = `Valid: ${formatDisplayDate(inp.value)} – ${formatDisplayDate(exp)}`;
+          if (rangeEl) rangeEl.textContent = `${formatDisplayDate(inp.value)} – ${formatDisplayDate(exp)}`;
         }
       });
     });

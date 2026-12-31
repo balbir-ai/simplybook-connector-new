@@ -27,7 +27,12 @@ const {
     fetchActiveSimplyBookPackages,
     fetchSimplyBookPublicPaymentProcessors,
     initiateSimplyBookNativePayment,
+    initiateSimplyBookFreeInvoicePayment,
     getSimplyBookPublicInvoice,
+    summarizeSimplyBookInvoice,
+    createNativeConsultationInvoice,
+    applyPromotionToSimplyBookInvoice,
+    removePromotionFromSimplyBookInvoice,
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,
@@ -52,7 +57,7 @@ const {
     createPayPalOrder,
     getPaymentProvidersStatus
 } = require('./payments');
-const { signToken, verifyToken } = require('./crypto');
+const { signToken, verifyToken, encryptSecret, decryptSecret } = require('./crypto');
 const { PUBLIC_BASE_URL } = require('./shopify');
 
 // Short-lived store for SimplyBook inline payment processor HTML/templates (15 min TTL)
@@ -578,6 +583,500 @@ function createPackagesRouter(rpcDeps) {
     proxyRouter.get('/packages/validate-coupon', handleValidatePackageCoupon);
     proxyRouter.post('/packages/validate-coupon', handleValidatePackageCoupon);
 
+    // =========================================================================
+    // Native SimplyBook Single-Invoice Lifecycle (Shared by Consultations & Packages)
+    // Zero temporary preview bookings, zero cancellations, zero duplicate invoices!
+    // =========================================================================
+
+    // Apply a coupon/promo code directly to an existing SimplyBook `new` invoice
+    proxyRouter.post('/invoice/:invoiceId/promo', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
+            const authRejection = validateNativeV2ClientSession(clientSession, 'apply a promo code');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
+            }
+
+            const invoiceId = String(req.params.invoiceId || '').trim();
+            const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+            if (!invoiceId || !code) {
+                return res.status(400).json({ success: false, error: 'Missing invoiceId or promo code.' });
+            }
+
+            const { invoice } = await applyPromotionToSimplyBookInvoice(
+                storeConfig,
+                clientSession.publicV2Token,
+                invoiceId,
+                code
+            );
+
+            return res.json({
+                success: true,
+                invoice,
+                discount: invoice.appliedPromo
+                    ? {
+                        couponApplied: true,
+                        instanceId: invoice.appliedPromo.instanceId,
+                        code: invoice.appliedPromo.code,
+                        title: invoice.appliedPromo.title,
+                        source: 'simplybook_public_v2',
+                        discountType: invoice.appliedPromo.discountType,
+                        discountValue: invoice.appliedPromo.discountValue,
+                        originalPrice: invoice.originalPrice.toFixed(2),
+                        taxAmount: invoice.taxAmount.toFixed(2),
+                        discountAmount: invoice.discountAmount.toFixed(2),
+                        finalPrice: invoice.finalAmount.toFixed(2),
+                        currency: invoice.currency
+                    }
+                    : null
+            });
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({
+                success: false,
+                code: error.code || undefined,
+                requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
+                error: error.message
+            });
+        }
+    });
+
+    // Remove an applied coupon/promo code directly from an existing SimplyBook `new` invoice
+    // Exposed as BOTH POST (Shopify App Proxy safe!) and DELETE
+    async function handleRemoveInvoicePromo(req, res) {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
+            const authRejection = validateNativeV2ClientSession(clientSession, 'remove a promo code');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
+            }
+
+            const invoiceId = String(req.params.invoiceId || '').trim();
+            const instanceId = String(req.params.instanceId || req.body?.instanceId || '').trim();
+            if (!invoiceId || !instanceId) {
+                return res.status(400).json({ success: false, error: 'Missing invoiceId or promo instanceId.' });
+            }
+
+            const { invoice } = await removePromotionFromSimplyBookInvoice(
+                storeConfig,
+                clientSession.publicV2Token,
+                invoiceId,
+                instanceId
+            );
+
+            return res.json({ success: true, invoice });
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({
+                success: false,
+                code: error.code || undefined,
+                requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
+                error: error.message
+            });
+        }
+    }
+
+    proxyRouter.post('/invoice/:invoiceId/promo/remove', handleRemoveInvoicePromo);
+    proxyRouter.delete('/invoice/:invoiceId/promo/:instanceId', handleRemoveInvoicePromo);
+
+    // Create ONE native SimplyBook consultation booking + linked `new` invoice (Step 2 -> Step 3)
+    proxyRouter.post('/consultation/invoice/create', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
+            const authRejection = validateNativeV2ClientSession(clientSession, 'continue to payment');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
+            }
+
+            const eventId = String(req.body?.eventId || req.body?.serviceId || '').trim();
+            const unitId = String(req.body?.unitId || req.body?.providerId || '').trim();
+            const date = String(req.body?.date || '').trim();
+            const time = String(req.body?.time || '').trim();
+            const count = Math.max(1, parseInt(req.body?.count, 10) || 1);
+
+            if (!eventId || !unitId || !ISO_DATE_RE.test(date) || !time) {
+                return res.status(400).json({ success: false, error: 'Missing required booking details (service, provider, date, time).' });
+            }
+
+            const [intakeRes, matrixRes, procsRes] = await Promise.allSettled([
+                callSimplyBook(storeConfig, 'getAdditionalFields', [eventId], true),
+                callSimplyBook(storeConfig, 'getStartTimeMatrix', [date, date, eventId, unitId, count]),
+                fetchSimplyBookPublicPaymentProcessors(storeConfig, clientSession.publicV2Token)
+            ]);
+
+            let intakeFields = [];
+            if (intakeRes.status === 'fulfilled') {
+                const raw = intakeRes.value;
+                intakeFields = raw ? (Array.isArray(raw) ? raw : Object.values(raw)) : [];
+            } else if (!isPluginDisabledRpcError(intakeRes.reason)) {
+                return res.status(503).json({ success: false, error: 'Unable to verify intake form fields. Please try again.' });
+            }
+
+            const resolvedFields = resolveDynamicAdditionalFields(
+                req.body?.additionalFields,
+                intakeFields,
+                storeConfig.simplybookCountryFieldHash,
+                ''
+            );
+            const { missing, invalid } = validateRequiredIntakeFields(resolvedFields, intakeFields);
+            if (missing.length > 0) {
+                return res.status(400).json({ success: false, code: 'MISSING_INTAKE_FIELDS', error: `Please complete required intake fields: ${missing.join(', ')}` });
+            }
+            if (invalid.length > 0) {
+                return res.status(400).json({ success: false, code: 'INVALID_INTAKE_FIELDS', error: `Invalid intake form values: ${invalid.join('; ')}` });
+            }
+
+            if (matrixRes.status === 'fulfilled') {
+                const availableTimes = extractSlotTimesForDate(matrixRes.value, date);
+                const normalizedTarget = time.length === 5 ? `${time}:00` : time;
+                const slotOpen = availableTimes.some((s) => String(s) === time || String(s) === normalizedTarget || String(s).slice(0, 5) === time.slice(0, 5));
+                if (!slotOpen) {
+                    return res.status(409).json({
+                        success: false,
+                        code: 'SLOT_UNAVAILABLE',
+                        error: 'The selected time slot is no longer available. Please choose another time.'
+                    });
+                }
+            }
+
+            const created = await createNativeConsultationInvoice(storeConfig, clientSession.publicV2Token, {
+                serviceId: eventId,
+                providerId: unitId,
+                date,
+                time,
+                count,
+                resolvedFields,
+                intakeFields
+            });
+
+            const nativeProcs = procsRes.status === 'fulfilled' && Array.isArray(procsRes.value) ? procsRes.value : [];
+            const stripeNative = nativeProcs.some((p) => p.name.toLowerCase().includes('stripe'));
+            const paypalNative = nativeProcs.some((p) => p.name.toLowerCase().includes('paypal'));
+
+            return res.json({
+                success: true,
+                invoice: created.invoice,
+                bookingId: created.bookingId,
+                bookingCode: created.bookingCode,
+                nativeProcessors: nativeProcs.map((p) => p.name),
+                paymentProviders: {
+                    stripe: { configured: stripeNative, mode: 'simplybook_native' },
+                    paypal: { configured: paypalNative, mode: 'simplybook_native' }
+                }
+            });
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({
+                success: false,
+                code: error.code || undefined,
+                requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
+                error: error.message
+            });
+        }
+    });
+
+    // Pay an existing native SimplyBook consultation invoice (Stripe / PayPal / $0 Free)
+    proxyRouter.post('/consultation/invoice/:invoiceId/pay', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
+            const authRejection = validateNativeV2ClientSession(clientSession, 'complete payment');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
+            }
+
+            const invoiceId = String(req.params.invoiceId || '').trim();
+            if (!invoiceId) {
+                return res.status(400).json({ success: false, error: 'Missing invoiceId.' });
+            }
+
+            const rawInv = await getSimplyBookPublicInvoice(
+                storeConfig,
+                clientSession.publicV2Token,
+                invoiceId,
+                'lines.bookings.service,lines.bookings.provider'
+            );
+            if (!rawInv) {
+                return res.status(404).json({ success: false, code: 'INVOICE_NOT_FOUND', error: 'This booking invoice could not be found. Please choose a time slot again.' });
+            }
+
+            const inv = summarizeSimplyBookInvoice(rawInv, storeConfig.currency || 'USD');
+            if (inv.status === 'paid' || inv.paymentReceived) {
+                const redirectUrl = storeConfig.bookingSuccessUrl
+                    ? appendQueryParam(
+                        appendQueryParam(storeConfig.bookingSuccessUrl, 'booking_code', inv.primaryBookingCode || inv.primaryBookingId || inv.number, true),
+                        'payment_status',
+                        'paid',
+                        true
+                    )
+                    : null;
+                return res.json({
+                    success: true,
+                    paymentFlow: 'simplybook_native',
+                    provider: inv.paymentProcessor || 'free',
+                    confirmed: true,
+                    invoiceId: inv.id,
+                    bookingId: inv.primaryBookingId,
+                    bookingCode: inv.primaryBookingCode || inv.primaryBookingId,
+                    amount: inv.finalAmount.toFixed(2),
+                    currency: inv.currency,
+                    redirectUrl
+                });
+            }
+
+            if (!inv.canBePaid || inv.status === 'cancelled' || inv.status === 'error') {
+                return res.status(410).json({
+                    success: false,
+                    code: 'INVOICE_EXPIRED',
+                    error: 'Your booking reservation has expired. Please select a time slot again.'
+                });
+            }
+
+            const firstBooking = inv.lines?.[0]?.bookings?.[0] || {};
+            const metaServiceId = String(req.body?.serviceId || firstBooking.service_id || firstBooking.service?.id || '');
+            const metaServiceName = String(req.body?.serviceName || firstBooking.service?.name || inv.lines?.[0]?.name || '');
+            const metaServiceDuration = firstBooking.duration || firstBooking.service?.duration || (req.body?.serviceDuration ? Number(req.body.serviceDuration) : null);
+            const metaProviderId = String(req.body?.providerId || firstBooking.provider_id || firstBooking.provider?.id || '');
+            const metaProviderName = String(req.body?.providerName || firstBooking.provider?.name || '');
+            const startDt = String(firstBooking.start_datetime || '').trim();
+            const metaDate = String(req.body?.date || (startDt.includes(' ') ? startDt.split(' ')[0] : '')).trim();
+            const metaTime = String(req.body?.time || (startDt.includes(' ') ? startDt.split(' ')[1] : '')).trim();
+            const bookingId = inv.primaryBookingId || String(req.body?.bookingId || '');
+            const bookingCode = inv.primaryBookingCode || String(req.body?.bookingCode || bookingId || inv.number);
+
+            // 1. Free / 100%-discounted invoice ($0.00): confirm natively via SimplyBook system=free!
+            if (inv.finalAmount === 0) {
+                const settled = await initiateSimplyBookFreeInvoicePayment(storeConfig, clientSession.publicV2Token, invoiceId);
+                if (!settled.paid) {
+                    return res.status(502).json({
+                        success: false,
+                        code: 'FREE_CONFIRMATION_FAILED',
+                        error: 'SimplyBook could not confirm this $0.00 booking automatically. Please try again.'
+                    });
+                }
+
+                const lockKey = `${shop || 'default'}:consult_inv:${invoiceId}`;
+                const claimed = await claimPaymentConfirmation(lockKey, {
+                    shop: shop || 'default',
+                    bookingId: bookingId || invoiceId,
+                    provider: 'free'
+                });
+                if (claimed && storeConfig?.shop) {
+                    emitConsultationLifecycleEvent(storeConfig, {
+                        shop: storeConfig.shop,
+                        bookingId: bookingId || invoiceId,
+                        bookingCode,
+                        serviceId: metaServiceId,
+                        serviceName: metaServiceName,
+                        serviceDuration: metaServiceDuration,
+                        providerId: metaProviderId,
+                        providerName: metaProviderName,
+                        date: metaDate || null,
+                        time: metaTime || null,
+                        appointmentDate: metaDate || null,
+                        appointmentTime: metaTime || null,
+                        status: 'confirmed',
+                        customerName: clientSession.name || '',
+                        customerEmail: clientSession.email || '',
+                        customerPhone: clientSession.phone || '',
+                        clientId: clientSession.clientId || inv.clientId || '',
+                        originalPrice: inv.originalPrice,
+                        taxAmount: inv.taxAmount,
+                        discountAmount: inv.discountAmount,
+                        finalAmount: 0,
+                        paidAmount: 0,
+                        couponApplied: Boolean(inv.appliedPromo),
+                        couponCode: inv.appliedPromo?.code || '',
+                        couponTitle: inv.appliedPromo?.title || '',
+                        currency: inv.currency,
+                        paymentMethod: 'free',
+                        paymentStatus: 'paid',
+                        transactionId: `sb_inv_${inv.number || invoiceId}`
+                    }, 'booking_confirmed').catch((e) => {
+                        console.warn(`[DataCX:${shop}] Free consultation confirmation event warning:`, e.message);
+                    });
+                }
+
+                const redirectUrl = storeConfig.bookingSuccessUrl
+                    ? appendQueryParam(
+                        appendQueryParam(storeConfig.bookingSuccessUrl, 'booking_code', bookingCode, true),
+                        'payment_status',
+                        'paid',
+                        true
+                    )
+                    : null;
+
+                return res.json({
+                    success: true,
+                    paymentFlow: 'simplybook_native',
+                    provider: 'free',
+                    confirmed: true,
+                    invoiceId: inv.id,
+                    bookingId,
+                    bookingCode,
+                    amount: '0.00',
+                    originalPrice: inv.originalPrice.toFixed(2),
+                    discountAmount: inv.discountAmount.toFixed(2),
+                    currency: inv.currency,
+                    redirectUrl
+                });
+            }
+
+            // 2. Paid invoice (> $0): initiate SimplyBook's native Stripe or PayPal checkout on THIS invoice!
+            const provider = String(req.body?.paymentProvider || 'stripe').toLowerCase().trim();
+            if (provider !== 'stripe' && provider !== 'paypal') {
+                return res.status(400).json({ success: false, error: 'Unsupported paymentProvider. Use "stripe" or "paypal".' });
+            }
+
+            const baseUrl = PUBLIC_BASE_URL.replace(/\/$/, '');
+            const returnToken = signToken(
+                {
+                    kind: 'sb_consult_return',
+                    shop: shop || '',
+                    invoiceId: inv.id,
+                    bookingId,
+                    bookingCode,
+                    provider,
+                    serviceId: metaServiceId,
+                    serviceName: metaServiceName,
+                    serviceDuration: metaServiceDuration,
+                    providerId: metaProviderId,
+                    providerName: metaProviderName,
+                    date: metaDate,
+                    time: metaTime,
+                    clientId: clientSession.clientId || inv.clientId || '',
+                    clientName: clientSession.name || '',
+                    clientEmail: clientSession.email || '',
+                    clientPhone: clientSession.phone || '',
+                    ctEnc: encryptSecret(clientSession.publicV2Token)
+                },
+                6 * 60 * 60
+            );
+            const callbackUrl = `${baseUrl}/api/consultation/simplybook-return?token=${encodeURIComponent(returnToken)}`;
+
+            const nativePay = await initiateSimplyBookNativePayment(storeConfig, clientSession.publicV2Token, {
+                invoiceId: inv.id,
+                requestedProvider: provider,
+                callbackUrl
+            });
+
+            if (!nativePay.supported) {
+                const availList = Array.isArray(nativePay.availableProcessors) && nativePay.availableProcessors.length
+                    ? ` Active SimplyBook processors: ${nativePay.availableProcessors.join(', ')}.`
+                    : '';
+                return res.status(503).json({
+                    success: false,
+                    code: 'PAYMENT_PROCESSOR_NOT_ACTIVE',
+                    error: `${provider === 'paypal' ? 'PayPal' : 'Stripe'} is not active in SimplyBook Accept Payments.${availList}`
+                });
+            }
+
+            let paymentUrl = nativePay.redirectUrl || null;
+            if (!paymentUrl && (nativePay.inlineContent || nativePay.template)) {
+                const formId = storeInlinePayForm(nativePay.inlineContent || nativePay.template, {
+                    companyLogin: storeConfig.simplybookCompanyLogin,
+                    invoiceId: inv.id
+                });
+                paymentUrl = `${baseUrl}/api/packages/simplybook-pay-form?token=${encodeURIComponent(formId)}`;
+            }
+
+            if (!paymentUrl) {
+                return res.status(502).json({
+                    success: false,
+                    code: 'PAYMENT_INIT_FAILED',
+                    error: `SimplyBook payment processor (${nativePay.processorSystem}) did not return a checkout URL.`
+                });
+            }
+
+            return res.json({
+                success: true,
+                paymentFlow: 'simplybook_native',
+                provider,
+                processorSystem: nativePay.processorSystem,
+                invoiceId: inv.id,
+                bookingId,
+                bookingCode,
+                amount: inv.finalAmount.toFixed(2),
+                originalPrice: inv.originalPrice.toFixed(2),
+                taxAmount: inv.taxAmount.toFixed(2),
+                discountAmount: inv.discountAmount.toFixed(2),
+                currency: inv.currency,
+                paymentUrl
+            });
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({
+                success: false,
+                code: error.code || undefined,
+                requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
+                error: error.message
+            });
+        }
+    });
+
+    // Create ONE native SimplyBook package `new` invoice when package checkout opens (zero duplicate draft invoices!)
+    proxyRouter.post('/packages/invoice/create', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { shop, storeConfig } = await resolveStoreContext(req);
+            const clientSession = readClientSession(req, shop);
+            const authRejection = validateNativeV2ClientSession(clientSession, 'purchase a package');
+            if (authRejection) {
+                return res.status(authRejection.status).json(authRejection.body);
+            }
+
+            const packageId = String(req.body?.packageId || '').trim();
+            const startDateInput = String(req.body?.startDate || '').trim();
+            if (!packageId) {
+                return res.status(400).json({ success: false, error: 'Missing packageId.' });
+            }
+
+            const [packages, companyDetails] = await Promise.all([
+                fetchPackagesWithServiceDurations(storeConfig),
+                fetchCompanyDetails(storeConfig)
+            ]);
+            const pkg = packages.find((p) => String(p.id) === packageId);
+            if (!pkg) {
+                return res.status(404).json({ success: false, error: 'Selected package is unavailable or inactive.' });
+            }
+            if (!pkg._hasValidPrice) {
+                return res.status(422).json({ success: false, error: 'Selected package does not have a valid price configured.' });
+            }
+
+            const todayInStore = companyDetails.currentDate || getTodayInTimezone(companyDetails.timezone);
+            const startDate = ISO_DATE_RE.test(startDateInput) ? startDateInput : todayInStore;
+            if (startDate < todayInStore) {
+                return res.status(400).json({ success: false, error: 'Package start date cannot be in the past.' });
+            }
+
+            const nativeInv = await createNativePackageInvoice(storeConfig, clientSession.publicV2Token, {
+                packageId: pkg.id,
+                startDate,
+                couponCode: ''
+            });
+            const effectiveStart = nativeInv.periodStart || startDate;
+            const expiryDate = calculateCalendarExpiryDate(effectiveStart, pkg.duration || 1, pkg.durationType || 'month');
+            const summary = summarizeSimplyBookInvoice(nativeInv.rawInvoice, pkg._currency || storeConfig.currency || 'USD');
+
+            return res.json({
+                success: true,
+                invoice: summary,
+                startDate: effectiveStart,
+                expiryDate
+            });
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({
+                success: false,
+                code: error.code || undefined,
+                requireClientAuth: error.code === 'CLIENT_AUTH_REQUIRED' ? true : undefined,
+                error: error.message
+            });
+        }
+    });
+
     function validateNativeV2ClientSession(clientSession, actionLabel = 'purchase a package') {
         if (!clientSession?.clientId) {
             return {
@@ -639,6 +1138,7 @@ function createPackagesRouter(rpcDeps) {
 
             const packageId = String(req.body?.packageId || '').trim();
             const startDateInput = String(req.body?.startDate || '').trim();
+            const existingInvoiceId = req.body?.existingInvoiceId ? String(req.body.existingInvoiceId).trim() : '';
             const couponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim() : '';
             const customer = req.body?.customer || req.body?.clientData || {};
             const customerName = String(clientSession.name || customer.name || '').trim();
@@ -696,12 +1196,57 @@ function createPackagesRouter(rpcDeps) {
             }
             attemptClaimed = true;
 
-            // Create native SimplyBook invoice + add package (+ apply coupon natively in SimplyBook!)
-            const nativeInvoice = await createNativePackageInvoice(storeConfig, clientSession.publicV2Token, {
-                packageId: pkg.id,
-                startDate,
-                couponCode
-            });
+            // Reuse the existing single SimplyBook `new` invoice if already created on modal open
+            // (preserving any promo code already applied directly on that invoice — zero duplicate invoices!),
+            // or create a fresh SimplyBook invoice if called directly without existingInvoiceId.
+            let nativeInvoice;
+            if (existingInvoiceId) {
+                const existingRaw = await getSimplyBookPublicInvoice(
+                    storeConfig,
+                    clientSession.publicV2Token,
+                    existingInvoiceId
+                );
+                if (!existingRaw) {
+                    await releaseBookingAttempt(attemptKey).catch(() => {});
+                    attemptClaimed = false;
+                    return res.status(410).json({
+                        success: false,
+                        code: 'INVOICE_EXPIRED',
+                        error: 'Your package order session has expired. Please reopen checkout to continue.'
+                    });
+                }
+                const existingSum = summarizeSimplyBookInvoice(existingRaw, pkg._currency || storeConfig.currency || 'USD');
+                if (!existingSum.canBePaid || existingSum.status === 'cancelled' || existingSum.status === 'error') {
+                    await releaseBookingAttempt(attemptKey).catch(() => {});
+                    attemptClaimed = false;
+                    return res.status(410).json({
+                        success: false,
+                        code: 'INVOICE_EXPIRED',
+                        error: 'Your package order session has expired. Please reopen checkout to continue.'
+                    });
+                }
+                nativeInvoice = {
+                    invoiceId: existingSum.id,
+                    invoiceNumber: existingSum.number,
+                    packageInstanceId: existingSum.packageInstanceId,
+                    clientId: existingSum.clientId || clientSession.clientId,
+                    updatedClientToken: clientSession.publicV2Token,
+                    periodStart: existingSum.periodStart || startDate,
+                    originalPrice: existingSum.originalPrice || Number(pkg._price),
+                    taxAmount: existingSum.taxAmount,
+                    discountAmount: existingSum.discountAmount,
+                    finalAmount: existingSum.finalAmount,
+                    currency: existingSum.currency || pkg._currency,
+                    appliedPromo: existingSum.appliedPromo,
+                    rawInvoice: existingRaw
+                };
+            } else {
+                nativeInvoice = await createNativePackageInvoice(storeConfig, clientSession.publicV2Token, {
+                    packageId: pkg.id,
+                    startDate,
+                    couponCode
+                });
+            }
 
             const originalPrice = nativeInvoice.originalPrice || Number(pkg._price);
             const taxAmount = nativeInvoice.taxAmount;
@@ -777,19 +1322,9 @@ function createPackagesRouter(rpcDeps) {
 
             // Free ($0) or 100%-discount coupon activates natively in SimplyBook via Public API first!
             if (isFree) {
-                let publicInv = await getSimplyBookPublicInvoice(storeConfig, activeClientToken, nativeInvoice.invoiceId).catch(() => null);
-                let isAlreadyPaid = Boolean(publicInv && (publicInv.status === 'paid' || publicInv.payment_received === true));
-
-                if (!isAlreadyPaid) {
-                    try {
-                        await initiateSimplyBookNativePayment(storeConfig, activeClientToken, {
-                            invoiceId: nativeInvoice.invoiceId,
-                            requestedProvider: 'delay'
-                        });
-                        publicInv = await getSimplyBookPublicInvoice(storeConfig, activeClientToken, nativeInvoice.invoiceId).catch(() => null);
-                        isAlreadyPaid = Boolean(publicInv && (publicInv.status === 'paid' || publicInv.payment_received === true));
-                    } catch {}
-                }
+                const settledFree = await initiateSimplyBookFreeInvoicePayment(storeConfig, activeClientToken, nativeInvoice.invoiceId);
+                const publicInv = settledFree.rawInvoice;
+                const isAlreadyPaid = Boolean(settledFree.paid);
 
                 let activated;
                 if (isAlreadyPaid) {
@@ -1868,6 +2403,126 @@ function createPackagesRouter(rpcDeps) {
             return res.json({ success: false, activated: false, status: invStatus || 'pending', purchaseId: purchase.id });
         } catch (error) {
             console.error('[SimplyBook Native Return] Error:', error.message);
+            return res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    // 6d. SimplyBook Native Consultation Payment Return URL (`callback_url` from GET /public/payment-processor/pay)
+    // Verifies payment status directly from SimplyBook Public REST API v2 (`GET /public/invoice/item/id/{id}`).
+    // Emits DataCX `booking_confirmed` event ONLY after verified SimplyBook confirmation (`status === 'paid'`).
+    cronRouter.get('/consultation/simplybook-return', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+        const decoded = verifyToken(token);
+        if (!decoded || decoded.kind !== 'sb_consult_return' || !decoded.invoiceId) {
+            return res.status(400).json({ success: false, error: 'Invalid or expired SimplyBook consultation return token.' });
+        }
+
+        try {
+            const shop = decoded.shop ? normalizeShop(decoded.shop) : null;
+            const storeConfig = await getStoreSettings(shop, { allowEnvFallback: !shop });
+            const clientToken = decoded.ctEnc ? decryptSecret(decoded.ctEnc) : '';
+
+            let rawInv = null;
+            const fetchInv = async () => {
+                if (clientToken) {
+                    rawInv = await getSimplyBookPublicInvoice(
+                        storeConfig,
+                        clientToken,
+                        decoded.invoiceId,
+                        'lines.bookings.service,lines.bookings.provider'
+                    ).catch(() => null);
+                }
+            };
+            await fetchInv();
+
+            const isPaidNow = () => Boolean(rawInv && (String(rawInv.status || '').toLowerCase() === 'paid' || rawInv.payment_received === true));
+            if (!isPaidNow() && rawInv && ['new', 'pending'].includes(String(rawInv.status || '').toLowerCase())) {
+                await new Promise((r) => setTimeout(r, 1500));
+                await fetchInv();
+            }
+
+            const inv = rawInv ? summarizeSimplyBookInvoice(rawInv, storeConfig.currency || 'USD') : null;
+            const bookingId = inv?.primaryBookingId || decoded.bookingId || decoded.invoiceId;
+            const bookingCode = inv?.primaryBookingCode || decoded.bookingCode || bookingId;
+
+            if (isPaidNow()) {
+                const lockKey = `${shop || 'default'}:consult_inv:${decoded.invoiceId}`;
+                const claimed = await claimPaymentConfirmation(lockKey, {
+                    shop: shop || 'default',
+                    bookingId: String(bookingId),
+                    provider: inv?.paymentProcessor || decoded.provider || 'simplybook_native'
+                });
+                if (claimed && storeConfig?.shop) {
+                    const firstBk = inv?.lines?.[0]?.bookings?.[0] || {};
+                    const startDt = String(firstBk.start_datetime || '').trim();
+                    const [bkDate, bkTime] = startDt.includes(' ')
+                        ? [startDt.split(' ')[0], startDt.split(' ')[1]]
+                        : [decoded.date || null, decoded.time || null];
+
+                    await emitConsultationLifecycleEvent(storeConfig, {
+                        shop: storeConfig.shop,
+                        bookingId: String(bookingId),
+                        bookingCode: String(bookingCode),
+                        serviceId: decoded.serviceId || (firstBk.service_id ? String(firstBk.service_id) : ''),
+                        serviceName: decoded.serviceName || firstBk.service?.name || inv?.lines?.[0]?.name || '',
+                        serviceDuration: decoded.serviceDuration || firstBk.duration || firstBk.service?.duration || null,
+                        providerId: decoded.providerId || (firstBk.provider_id ? String(firstBk.provider_id) : ''),
+                        providerName: decoded.providerName || firstBk.provider?.name || '',
+                        date: bkDate,
+                        time: bkTime,
+                        appointmentDate: bkDate,
+                        appointmentTime: bkTime,
+                        status: 'confirmed',
+                        customerName: decoded.clientName || '',
+                        customerEmail: decoded.clientEmail || '',
+                        customerPhone: decoded.clientPhone || '',
+                        clientId: decoded.clientId || inv?.clientId || '',
+                        originalPrice: inv?.originalPrice ?? 0,
+                        taxAmount: inv?.taxAmount ?? 0,
+                        discountAmount: inv?.discountAmount ?? 0,
+                        finalAmount: inv?.finalAmount ?? 0,
+                        paidAmount: inv?.finalAmount ?? 0,
+                        couponApplied: Boolean(inv?.appliedPromo),
+                        couponCode: inv?.appliedPromo?.code || '',
+                        couponTitle: inv?.appliedPromo?.title || '',
+                        currency: inv?.currency || storeConfig.currency || 'USD',
+                        paymentMethod: inv?.paymentProcessor || decoded.provider || 'simplybook_native',
+                        paymentStatus: 'paid',
+                        transactionId: inv?.number ? `sb_inv_${inv.number}` : `sb_inv_${decoded.invoiceId}`
+                    }, 'booking_confirmed').catch((e) => {
+                        console.warn(`[DataCX:${shop}] Consultation native return event warning:`, e.message);
+                    });
+                }
+
+                if (storeConfig?.bookingSuccessUrl) {
+                    let url = appendQueryParam(storeConfig.bookingSuccessUrl, 'booking_code', bookingCode, true);
+                    url = appendQueryParam(url, 'invoice_id', decoded.invoiceId, true);
+                    url = appendQueryParam(url, 'payment_status', 'paid', true);
+                    return res.redirect(url);
+                }
+                return res.json({ success: true, confirmed: true, bookingId, bookingCode, invoiceId: decoded.invoiceId });
+            }
+
+            const invStatus = String(inv?.status || '').toLowerCase();
+            if (invStatus === 'cancelled' || invStatus === 'error' || inv?.canBePaid === false) {
+                if (storeConfig?.bookingCancelUrl) {
+                    let url = appendQueryParam(storeConfig.bookingCancelUrl, 'cancelled', '1', true);
+                    url = appendQueryParam(url, 'provider', decoded.provider || 'simplybook', true);
+                    return res.redirect(url);
+                }
+                return res.json({ success: false, cancelled: true, status: invStatus || 'cancelled' });
+            }
+
+            // Still pending (customer returned early or async payment clearing — do NOT emit confirmed event)
+            if (storeConfig?.bookingCancelUrl) {
+                let url = appendQueryParam(storeConfig.bookingCancelUrl, 'payment_status', invStatus || 'pending', true);
+                url = appendQueryParam(url, 'invoice_id', decoded.invoiceId, true);
+                return res.redirect(url);
+            }
+            return res.json({ success: false, confirmed: false, status: invStatus || 'pending', invoiceId: decoded.invoiceId });
+        } catch (error) {
+            console.error('[SimplyBook Consultation Return] Error:', error.message);
             return res.status(500).json({ success: false, error: error.message });
         }
     });

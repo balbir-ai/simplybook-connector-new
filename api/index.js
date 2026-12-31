@@ -45,7 +45,7 @@ app.post(
 
 app.use(cors({
     origin: true,
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Shopify-Shop-Domain', 'X-Idempotency-Key', 'X-Client-Session'],
     credentials: true
 }));

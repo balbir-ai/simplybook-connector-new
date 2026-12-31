@@ -27,8 +27,10 @@ const {
     readClientSession,
     clearClientSessionCookie,
     buildSimplyBookAuthorizedClientData,
-    isClientAuthRequiredRpcError
+    isClientAuthRequiredRpcError,
+    getSimplyBookPublicV2Token
 } = require('./client-auth.service');
+const { fetchSimplyBookPublicPaymentProcessors } = require('./simplybook-packages.service');
 const {
     findOrCreateShopifyCustomer,
     buildShopifyMultipassUrl
@@ -1039,11 +1041,46 @@ function buildDryRunPayload(shop, prepared, providers) {
 router.get('/payment-methods-check', async (req, res) => {
     try {
         const { shop, storeConfig } = await resolveStoreContext(req);
-        const providers = getPaymentProvidersStatus(storeConfig);
+        const connectorProviders = getPaymentProvidersStatus(storeConfig);
+        const clientSession = readClientSession(req, shop);
+
+        let sbNativeProcs = [];
+        let nativeInvoiceSupported = false;
+        if (storeConfig?.simplybookWidgetApiKey) {
+            try {
+                let tok = clientSession?.publicV2Token || null;
+                if (!tok) {
+                    const pub = await getSimplyBookPublicV2Token(storeConfig);
+                    if (pub?.ok && pub.token) {
+                        tok = pub.token;
+                        nativeInvoiceSupported = true;
+                    }
+                } else {
+                    nativeInvoiceSupported = true;
+                }
+                if (tok) {
+                    sbNativeProcs = await fetchSimplyBookPublicPaymentProcessors(storeConfig, tok);
+                }
+            } catch {}
+        }
+
+        const nativeStripe = sbNativeProcs.some((p) => p.name.toLowerCase().includes('stripe'));
+        const nativePayPal = sbNativeProcs.some((p) => p.name.toLowerCase().includes('paypal'));
+        const hasNativePayment = nativeInvoiceSupported && (nativeStripe || nativePayPal);
+
+        const providers = hasNativePayment
+            ? {
+                stripe: { configured: nativeStripe, mode: 'simplybook_native' },
+                paypal: { configured: nativePayPal, mode: 'simplybook_native' }
+            }
+            : connectorProviders;
+
         return res.json({
             success: true,
             shop,
             currency: storeConfig.currency,
+            nativeInvoiceSupported: Boolean(hasNativePayment),
+            simplybookNativeProcessors: sbNativeProcs.map((p) => p.name),
             anyConfigured: Boolean(providers.stripe.configured || providers.paypal.configured),
             testModeForced: process.env.BOOKING_TEST_MODE === 'true',
             providers

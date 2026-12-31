@@ -521,10 +521,345 @@ async function initiateSimplyBookNativePayment(storeConfig, clientPublicV2Token,
 }
 
 /**
+ * Normalizes a native SimplyBook `InvoiceEntity` returned by Public REST API v2 into a
+ * consistent, authoritative summary used by both consultations and packages.
+ */
+function summarizeSimplyBookInvoice(inv, fallbackCurrency = 'USD') {
+    if (!inv || typeof inv !== 'object') return null;
+
+    const rawLines = Array.isArray(inv.lines) ? inv.lines : [];
+    const lines = rawLines.map((l) => {
+        const bookingsArr = Array.isArray(l?.bookings) ? l.bookings : [];
+        const bIds = Array.isArray(l?.booking_ids)
+            ? l.booking_ids.map((id) => String(id))
+            : bookingsArr.map((b) => (b?.id !== undefined && b?.id !== null ? String(b.id) : '')).filter(Boolean);
+        return {
+            id: l?.id !== undefined && l?.id !== null ? String(l.id) : null,
+            name: String(l?.name || '').trim(),
+            type: String(l?.type || '').toLowerCase(),
+            price: Number(l?.price ?? 0),
+            discount: Math.abs(Number(l?.discount ?? 0)),
+            taxAmount: Number(l?.tax_amount ?? 0),
+            amount: Number(l?.amount ?? l?.final_price ?? l?.price ?? 0),
+            qty: Number(l?.qty ?? 1),
+            packageId: l?.package_id !== undefined && l?.package_id !== null ? String(l.package_id) : null,
+            packageInstanceId: l?.package_instance_id !== undefined && l?.package_instance_id !== null ? String(l.package_instance_id) : null,
+            periodStart: l?.period_start ? String(l.period_start).slice(0, 10) : null,
+            bookingIds: bIds,
+            bookings: bookingsArr
+        };
+    });
+
+    const taxSum = Array.isArray(inv.taxes)
+        ? inv.taxes.reduce((s, t) => s + Number(t?.amount || 0), 0)
+        : lines.reduce((s, l) => s + Number(l.taxAmount || 0), 0);
+
+    const linePriceSum = lines.reduce((s, l) => s + (Number(l.price || 0) * Math.max(1, Number(l.qty || 1))), 0);
+    const discountAmount = Number(Math.abs(Number(inv.discount ?? 0)).toFixed(2));
+    const finalAmount = Number(Math.max(0, Number(inv.amount ?? 0)).toFixed(2));
+    const originalPrice = Number(
+        (linePriceSum > 0 ? linePriceSum : Math.max(0, finalAmount + discountAmount - taxSum)).toFixed(2)
+    );
+    const currency = String(inv.currency || fallbackCurrency || 'USD').trim().toUpperCase();
+
+    const promoInst = Array.isArray(inv.promotion_instances) && inv.promotion_instances.length
+        ? inv.promotion_instances[0]
+        : null;
+    const appliedPromo = promoInst
+        ? {
+            instanceId: promoInst.id !== undefined && promoInst.id !== null ? String(promoInst.id) : null,
+            code: String(promoInst.code || '').trim(),
+            title: String(promoInst.promotion?.name || promoInst.name || promoInst.code || '').trim(),
+            discountType: String(promoInst.promotion?.discount_type || '').toLowerCase().includes('percent') ? 'percentage' : 'fixed',
+            discountValue: Number(promoInst.promotion?.discount ?? discountAmount),
+            discountAmount
+        }
+        : null;
+
+    const bookingIds = [];
+    const bookings = [];
+    for (const l of lines) {
+        for (const bid of l.bookingIds) {
+            if (!bookingIds.includes(bid)) bookingIds.push(bid);
+        }
+        for (const bk of l.bookings) {
+            if (bk && typeof bk === 'object') bookings.push(bk);
+        }
+    }
+
+    const pkgLine = lines.find((l) => l.packageId || l.packageInstanceId || l.type === 'package') || null;
+    const packageInstanceId =
+        pkgLine?.packageInstanceId ||
+        (inv.package_instances?.[0]?.id !== undefined && inv.package_instances?.[0]?.id !== null
+            ? String(inv.package_instances[0].id)
+            : null);
+
+    return {
+        id: inv.id !== undefined && inv.id !== null ? String(inv.id) : null,
+        invoiceId: inv.id !== undefined && inv.id !== null ? String(inv.id) : null,
+        number: String(inv.number || inv.id || ''),
+        status: String(inv.status || 'new').toLowerCase(),
+        datetime: inv.datetime || null,
+        dueDatetime: inv.due_datetime || null,
+        paymentDatetime: inv.payment_datetime || null,
+        paymentReceived: Boolean(inv.payment_received),
+        paymentProcessor: inv.payment_processor || null,
+        canBePaid: inv.can_be_paid !== false,
+        clientId: inv.client_id !== undefined && inv.client_id !== null ? String(inv.client_id) : null,
+        originalPrice,
+        taxAmount: Number(taxSum.toFixed(2)),
+        discountAmount,
+        finalAmount,
+        isFree: finalAmount === 0,
+        currency,
+        appliedPromo,
+        bookingIds,
+        primaryBookingId: bookingIds[0] || (bookings[0]?.id !== undefined ? String(bookings[0].id) : null),
+        primaryBookingCode: bookings[0]?.code ? String(bookings[0].code) : null,
+        packageId: pkgLine?.packageId || null,
+        packageInstanceId,
+        periodStart: pkgLine?.periodStart || null,
+        lines
+    };
+}
+
+/**
+ * Native SimplyBook Single-Invoice Consultation Creation (matches https://<company>.simplybook.me/v2/):
+ * 1. Creates ONE `new` invoice (`POST /public/invoice`)
+ * 2. Attaches ONE consultation booking (`POST /public/booking/item`) to that invoice
+ * 3. Fetches authoritative `InvoiceEntity` (`GET /public/invoice/item/id/{invoiceId}`)
+ * Zero temporary bookings, zero cancellations, zero duplicate bookings!
+ */
+async function createNativeConsultationInvoice(storeConfig, clientPublicV2Token, {
+    serviceId,
+    providerId,
+    date,
+    time,
+    count = 1,
+    resolvedFields = {},
+    intakeFields = []
+}) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Please sign in or create an account to continue to payment.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
+    }
+
+    let activeToken = clientPublicV2Token;
+    let invRes;
+    try {
+        invRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice`,
+            {
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
+            },
+            { headers: buildPublicV2Headers(company, activeToken), timeout: 12000 }
+        );
+    } catch (err) {
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Could not initialize SimplyBook booking invoice'));
+        wrapped.statusCode = status === 401 ? 401 : 502;
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
+    }
+
+    const invoiceId = invRes.data?.id ? String(invRes.data.id) : null;
+    if (invRes.data?.token) activeToken = invRes.data.token;
+    if (!invoiceId) {
+        throw new Error('SimplyBook did not return an invoice ID when initializing booking checkout.');
+    }
+
+    const normTime = String(time || '').trim().length === 5 ? `${String(time).trim()}:00` : String(time || '').trim();
+    const startDatetime = `${String(date).trim()} ${normTime}`;
+
+    let bookRes;
+    try {
+        bookRes = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/booking/item`,
+            {
+                invoice_id: Number(invoiceId) || invoiceId,
+                service_id: Number(serviceId) || serviceId,
+                provider_id: Number(providerId) || providerId,
+                start_datetime: startDatetime,
+                count: Math.max(1, parseInt(count, 10) || 1),
+                additional_fields: formatAdditionalFieldsForV2(resolvedFields, intakeFields),
+                terms: {
+                    simplybook_terms: true,
+                    user_terms: true,
+                    cancellation_terms: true
+                }
+            },
+            { headers: buildPublicV2Headers(company, activeToken), timeout: 15000 }
+        );
+    } catch (err) {
+        const status = err?.response?.status;
+        const msg = extractApiError(err, 'Could not reserve the selected consultation slot');
+        const wrapped = new Error(msg);
+        wrapped.statusCode = status === 401 ? 401 : (status === 400 ? 409 : 502);
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        else if (/not available|busy|time/i.test(msg)) wrapped.code = 'SLOT_UNAVAILABLE';
+        throw wrapped;
+    }
+
+    if (bookRes.data?.token) activeToken = bookRes.data.token;
+    const bookingsArr = Array.isArray(bookRes.data?.bookings) ? bookRes.data.bookings : [];
+    const createdBooking = bookingsArr[0] || bookRes.data || {};
+    const bookingId = createdBooking?.id !== undefined && createdBooking?.id !== null ? String(createdBooking.id) : null;
+    const bookingCode = createdBooking?.code ? String(createdBooking.code) : bookingId;
+
+    const rawInvoice = await getSimplyBookPublicInvoice(
+        storeConfig,
+        activeToken,
+        invoiceId,
+        'lines.bookings.service,lines.bookings.provider'
+    ).catch(() => null);
+
+    const summary = summarizeSimplyBookInvoice(
+        rawInvoice || { id: Number(invoiceId), status: 'new', currency: storeConfig?.currency || 'USD' },
+        storeConfig?.currency || 'USD'
+    );
+    if (bookingId && !summary.primaryBookingId) summary.primaryBookingId = bookingId;
+    if (bookingCode && !summary.primaryBookingCode) summary.primaryBookingCode = bookingCode;
+
+    return {
+        invoice: summary,
+        bookingId: summary.primaryBookingId || bookingId,
+        bookingCode: summary.primaryBookingCode || bookingCode,
+        updatedClientToken: activeToken,
+        rawInvoice
+    };
+}
+
+/**
+ * Applies a coupon/promo code directly to an existing SimplyBook `new` invoice
+ * (`POST /public/invoice/promotion/id/{invoiceId}`) — exact native SimplyBook behavior!
+ */
+async function applyPromotionToSimplyBookInvoice(storeConfig, clientPublicV2Token, invoiceId, code) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    const trimmedCode = String(code || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Please sign in to apply your promo code.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
+    }
+    if (!invoiceId || !trimmedCode) {
+        const err = new Error('Missing invoice ID or promo code.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    try {
+        const res = await axios.post(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}`,
+            { code: trimmedCode },
+            { headers: buildPublicV2Headers(company, clientPublicV2Token), timeout: 12000 }
+        );
+        const summary = summarizeSimplyBookInvoice(res.data, storeConfig?.currency || 'USD');
+        return { invoice: summary, rawInvoice: res.data };
+    } catch (err) {
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Invalid or inapplicable promo code'));
+        wrapped.statusCode = status === 401 ? 401 : 422;
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        else wrapped.code = 'INVALID_COUPON';
+        throw wrapped;
+    }
+}
+
+/**
+ * Removes an applied coupon/promo code directly from an existing SimplyBook `new` invoice
+ * (`DELETE /public/invoice/promotion/id/{invoiceId}/instance-id/{promoInstanceId}`).
+ */
+async function removePromotionFromSimplyBookInvoice(storeConfig, clientPublicV2Token, invoiceId, promoInstanceId) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token) {
+        const err = new Error('Please sign in to manage promo codes on this order.');
+        err.statusCode = 401;
+        err.code = 'CLIENT_AUTH_REQUIRED';
+        throw err;
+    }
+    if (!invoiceId || !promoInstanceId) {
+        const err = new Error('Missing invoice ID or promotion instance ID.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    try {
+        const res = await axios.delete(
+            `${SIMPLYBOOK_REST_V2_URL}/public/invoice/promotion/id/${encodeURIComponent(invoiceId)}/instance-id/${encodeURIComponent(promoInstanceId)}`,
+            { headers: buildPublicV2Headers(company, clientPublicV2Token), timeout: 12000 }
+        );
+        const summary = summarizeSimplyBookInvoice(res.data, storeConfig?.currency || 'USD');
+        return { invoice: summary, rawInvoice: res.data };
+    } catch (err) {
+        const status = err?.response?.status;
+        const wrapped = new Error(extractApiError(err, 'Could not remove promo code from invoice'));
+        wrapped.statusCode = status === 401 ? 401 : 422;
+        if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
+        throw wrapped;
+    }
+}
+
+/**
+ * Settles a $0.00 (free or 100%-discounted) SimplyBook invoice natively via Public REST API v2
+ * (matching SimplyBook's native `_startFreeInvoicePayment` using `system=free`, with `delay` fallback).
+ */
+async function initiateSimplyBookFreeInvoicePayment(storeConfig, clientPublicV2Token, invoiceId) {
+    const company = (storeConfig?.simplybookCompanyLogin || '').trim();
+    if (!company || !clientPublicV2Token || !invoiceId) {
+        return { paid: false, invoice: null, rawInvoice: null };
+    }
+
+    let raw = await getSimplyBookPublicInvoice(
+        storeConfig,
+        clientPublicV2Token,
+        invoiceId,
+        'lines.bookings.service,lines.bookings.provider'
+    ).catch(() => null);
+
+    const isPaid = (inv) => Boolean(inv && (String(inv.status || '').toLowerCase() === 'paid' || inv.payment_received === true));
+    if (isPaid(raw)) {
+        return { paid: true, invoice: summarizeSimplyBookInvoice(raw, storeConfig?.currency || 'USD'), rawInvoice: raw };
+    }
+
+    for (const sys of ['free', 'delay']) {
+        try {
+            await axios.get(`${SIMPLYBOOK_REST_V2_URL}/public/payment-processor/pay`, {
+                headers: buildPublicV2Headers(company, clientPublicV2Token),
+                params: { invoice_id: Number(invoiceId) || invoiceId, system: sys },
+                timeout: 12000
+            });
+            raw = await getSimplyBookPublicInvoice(
+                storeConfig,
+                clientPublicV2Token,
+                invoiceId,
+                'lines.bookings.service,lines.bookings.provider'
+            ).catch(() => raw);
+            if (isPaid(raw)) {
+                return { paid: true, invoice: summarizeSimplyBookInvoice(raw, storeConfig?.currency || 'USD'), rawInvoice: raw };
+            }
+        } catch {}
+    }
+
+    return {
+        paid: isPaid(raw),
+        invoice: raw ? summarizeSimplyBookInvoice(raw, storeConfig?.currency || 'USD') : null,
+        rawInvoice: raw
+    };
+}
+
+/**
  * Fetches an invoice directly from SimplyBook Public REST API v2 (`GET /public/invoice/item/id/{id}`)
  * using the client's Public v2 token (NO Admin API credentials required!).
  */
-async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invoiceId) {
+async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invoiceId, include = 'lines.bookings.service,lines.bookings.provider') {
     const company = (storeConfig?.simplybookCompanyLogin || '').trim();
     if (!company || !clientPublicV2Token || !invoiceId) return null;
 
@@ -532,7 +867,7 @@ async function getSimplyBookPublicInvoice(storeConfig, clientPublicV2Token, invo
         `${SIMPLYBOOK_REST_V2_URL}/public/invoice/item/id/${encodeURIComponent(invoiceId)}`,
         {
             headers: buildPublicV2Headers(company, clientPublicV2Token),
-            params: { include: 'bookings' },
+            params: include ? { include } : undefined,
             timeout: 12000
         }
     );
@@ -1427,7 +1762,12 @@ module.exports = {
     fetchSimplyBookPublicPaymentProcessors,
     matchSimplyBookProcessorSystem,
     initiateSimplyBookNativePayment,
+    initiateSimplyBookFreeInvoicePayment,
     getSimplyBookPublicInvoice,
+    summarizeSimplyBookInvoice,
+    createNativeConsultationInvoice,
+    applyPromotionToSimplyBookInvoice,
+    removePromotionFromSimplyBookInvoice,
     fetchClientEligiblePackagesForService,
     createNativePackageInvoice,
     activatePackageInSimplyBook,

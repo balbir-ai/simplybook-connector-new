@@ -1587,11 +1587,13 @@
     additionalFields: {},
     paymentConfig: {
       currency: 'USD',
+      nativeInvoiceSupported: false,
       anyConfigured: false,
       providers: { stripe: { configured: false }, paypal: { configured: false } }
     },
     selectedGateway: null,
     appliedPromo: null,
+    activeInvoice: null,
     idempotencyKey: null,
     isSubmitting: false,
     packageRedemption: null,
@@ -1603,12 +1605,14 @@
     clientAuth: {
       checked: false,
       authenticated: false,
+      hasPublicV2Session: false,
       clientLoginRequired: false,
       companyName: '',
       client: null,
       token: ''
     },
     pendingAuthContinue: false,
+    pendingCreateInvoice: false,
     pendingPromoApply: false
   };
 
@@ -1655,11 +1659,14 @@
         outBtn.addEventListener('click', async () => {
           saveClientToken('', false);
           state.clientAuth.authenticated = false;
+          state.clientAuth.hasPublicV2Session = false;
           state.clientAuth.client = null;
+          state.activeInvoice = null;
+          state.appliedPromo = null;
           state.eligiblePackages = [];
           state.selectedEligiblePackage = null;
           renderAuthBar();
-          if (state.step === 3) renderStep3();
+          if (state.step === 3) goToStep(2);
           fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
         });
       }
@@ -1706,11 +1713,13 @@
       if (json && json.success) {
         state.clientAuth.checked = true;
         state.clientAuth.authenticated = Boolean(json.authenticated && json.client);
+        state.clientAuth.hasPublicV2Session = Boolean(json.hasPublicV2Session);
         state.clientAuth.clientLoginRequired = Boolean(json.clientLoginRequired);
         state.clientAuth.companyName = json.companyName || '';
         state.clientAuth.client = json.client || null;
         if (!state.clientAuth.authenticated) {
           saveClientToken('', false);
+          state.clientAuth.hasPublicV2Session = false;
           state.eligiblePackages = [];
           state.selectedEligiblePackage = null;
         }
@@ -2080,6 +2089,7 @@
     state.selectedProvider = prov;
     state.selectedDate = null;
     state.selectedTime = null;
+    state.activeInvoice = null;
     state.appliedPromo = null;
     if (promoMsgEl) promoMsgEl.hidden = true;
     state.slotsMap = {};
@@ -2230,6 +2240,7 @@
   async function selectDate(iso) {
     state.selectedDate = iso;
     state.selectedTime = null;
+    state.activeInvoice = null;
     state.appliedPromo = null;
     if (promoMsgEl) promoMsgEl.hidden = true;
     resetIdempotencyKey();
@@ -2279,6 +2290,7 @@
         const nextTime = btn.getAttribute('data-sbb-slot');
         if (state.selectedTime !== nextTime) {
           state.selectedTime = nextTime;
+          state.activeInvoice = null;
           state.appliedPromo = null;
           if (promoMsgEl) promoMsgEl.hidden = true;
           resetIdempotencyKey();
@@ -2504,6 +2516,22 @@
   }
 
   function computeTotals() {
+    if (state.activeInvoice && state.activeInvoice.id) {
+      const inv = state.activeInvoice;
+      const base = Number(inv.originalPrice ?? 0);
+      const tax = Number(inv.taxAmount ?? 0);
+      const discount = Number(inv.discountAmount ?? 0);
+      const finalPrice = Math.max(0, Number(inv.finalAmount ?? (base + tax - discount)));
+      return {
+        hasValidPrice: true,
+        base,
+        tax,
+        discount,
+        finalPrice,
+        currency: inv.currency || state.selectedService?._currency || state.paymentConfig.currency || 'USD',
+        isFree: finalPrice === 0
+      };
+    }
     const svc = state.selectedService;
     const hasValidPrice = Boolean(svc && svc._hasValidPrice);
     const base = hasValidPrice ? Number(svc._price) : null;
@@ -2513,11 +2541,131 @@
     return {
       hasValidPrice,
       base,
+      tax: 0,
       discount,
       finalPrice,
       currency,
       isFree: hasValidPrice && finalPrice === 0
     };
+  }
+
+  function applyInvoiceSnapshot(inv) {
+    if (!inv || !inv.id) return;
+    state.activeInvoice = {
+      ...inv,
+      serviceId: String(state.selectedService?.id || ''),
+      providerId: String(state.selectedProvider?.id || ''),
+      date: state.selectedDate || '',
+      time: state.selectedTime || ''
+    };
+    if (inv.appliedPromo && inv.appliedPromo.code) {
+      state.appliedPromo = {
+        code: inv.appliedPromo.code,
+        title: inv.appliedPromo.title || inv.appliedPromo.code,
+        instanceId: inv.appliedPromo.instanceId || '',
+        discountAmount: Number(inv.discountAmount || inv.appliedPromo.discountAmount || 0).toFixed(2),
+        finalPrice: Number(inv.finalAmount || 0).toFixed(2),
+        currency: inv.currency || 'USD'
+      };
+    } else {
+      state.appliedPromo = null;
+    }
+  }
+
+  async function ensureNativeConsultationInvoice() {
+    if (!state.paymentConfig.nativeInvoiceSupported) return null;
+    if (
+      state.activeInvoice &&
+      state.activeInvoice.id &&
+      state.activeInvoice.serviceId === String(state.selectedService?.id || '') &&
+      state.activeInvoice.providerId === String(state.selectedProvider?.id || '') &&
+      state.activeInvoice.date === (state.selectedDate || '') &&
+      state.activeInvoice.time === (state.selectedTime || '')
+    ) {
+      return state.activeInvoice;
+    }
+
+    const activeTok = getActiveClientToken();
+    const res = await fetch(`${proxyBase}/consultation/invoice/create`, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        eventId: String(state.selectedService.id),
+        unitId: String(state.selectedProvider.id),
+        date: state.selectedDate,
+        time: state.selectedTime,
+        count: 1,
+        additionalFields: state.additionalFields || {},
+        ...(activeTok ? { clientSessionToken: activeTok } : {})
+      })
+    });
+    const json = await parseJsonSafely(res, 'consultation-invoice-create');
+    if (!json) {
+      throw new Error('Unable to prepare your booking summary right now. Please try again shortly.');
+    }
+    if (json.code === 'CLIENT_AUTH_REQUIRED' || json.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || json.requireClientAuth) {
+      const authErr = new Error(json.error || 'Please sign in to continue.');
+      authErr.requireClientAuth = true;
+      throw authErr;
+    }
+    if (!res.ok || !json.success || !json.invoice) {
+      throw new Error(json.error || 'Could not reserve the selected time slot. Please choose another time.');
+    }
+    if (json.paymentProviders) {
+      state.paymentConfig.providers = json.paymentProviders;
+      state.paymentConfig.anyConfigured = Boolean(json.paymentProviders.stripe?.configured || json.paymentProviders.paypal?.configured);
+    }
+    applyInvoiceSnapshot(json.invoice);
+    return state.activeInvoice;
+  }
+
+  async function proceedToStep3WithNativeInvoice() {
+    if (!state.paymentConfig.nativeInvoiceSupported || state.packageRedemption) {
+      goToStep(3);
+      return;
+    }
+    if (state.selectedEligiblePackage && state.useEligiblePackage) {
+      goToStep(3);
+      return;
+    }
+
+    if (!state.clientAuth.checked || !state.clientAuth.authenticated || !state.clientAuth.hasPublicV2Session) {
+      await refreshClientSession();
+    }
+    if (!state.clientAuth.authenticated || !state.clientAuth.hasPublicV2Session) {
+      state.pendingCreateInvoice = true;
+      openAuthModal(false);
+      return;
+    }
+
+    const origBtnText = toStep3Btn ? toStep3Btn.textContent : '';
+    if (toStep3Btn) {
+      toStep3Btn.disabled = true;
+      toStep3Btn.textContent = 'Preparing payment summary...';
+    }
+    try {
+      await ensureNativeConsultationInvoice();
+      goToStep(3);
+    } catch (err) {
+      if (err.requireClientAuth) {
+        saveClientToken('', false);
+        state.clientAuth.authenticated = false;
+        state.clientAuth.hasPublicV2Session = false;
+        state.clientAuth.client = null;
+        renderAuthBar();
+        state.pendingCreateInvoice = true;
+        openAuthModal(false);
+        return;
+      }
+      showAlert('err', err.message);
+    } finally {
+      if (toStep3Btn) {
+        toStep3Btn.disabled = false;
+        toStep3Btn.textContent = origBtnText || 'Continue to Payment';
+      }
+    }
   }
 
   function renderStep3() {
@@ -2578,9 +2726,12 @@
         </div>`;
       const usePkgCb = gatewayAreaEl.querySelector('[data-sbb-use-pkg]');
       if (usePkgCb) {
-        usePkgCb.addEventListener('change', () => {
+        usePkgCb.addEventListener('change', async () => {
           state.useEligiblePackage = Boolean(usePkgCb.checked);
           resetIdempotencyKey();
+          if (!state.useEligiblePackage && state.paymentConfig.nativeInvoiceSupported && !state.activeInvoice) {
+            try { await ensureNativeConsultationInvoice(); } catch (e) { showAlert('err', e.message); }
+          }
           renderStep3();
         });
       }
@@ -2595,7 +2746,8 @@
       <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryProvider)}</span><span class="sbb-summary-val">${escapeHtml(state.selectedProvider?.name || '-')}</span></div>
       <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryCategory)}</span><span class="sbb-summary-val">${escapeHtml(catLabel)}</span></div>
       <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryPrice)}</span><span class="sbb-summary-val">${escapeHtml(formatMoney(totals.base, totals.currency, totals.hasValidPrice))}</span></div>
-      ${totals.discount > 0 ? `<div class="sbb-summary-line"><span class="sbb-summary-label">Voucher (${escapeHtml(state.appliedPromo.code)}):</span><span class="sbb-summary-val" style="color:#225c1c;">-${escapeHtml(formatMoney(totals.discount, totals.currency, true))}</span></div>` : ''}
+      ${totals.tax > 0 ? `<div class="sbb-summary-line"><span class="sbb-summary-label">Tax:</span><span class="sbb-summary-val">${escapeHtml(formatMoney(totals.tax, totals.currency, true))}</span></div>` : ''}
+      ${totals.discount > 0 ? `<div class="sbb-summary-line"><span class="sbb-summary-label">Voucher (${escapeHtml(state.appliedPromo?.code || '')}):</span><span class="sbb-summary-val" style="color:#225c1c;">-${escapeHtml(formatMoney(totals.discount, totals.currency, true))}</span></div>` : ''}
     `;
 
     sumTotalEl.textContent = formatMoney(totals.finalPrice, totals.currency, totals.hasValidPrice);
@@ -2704,6 +2856,7 @@
     state.selectedProvider = null;
     state.selectedDate = null;
     state.selectedTime = null;
+    state.activeInvoice = null;
     state.appliedPromo = null;
     if (promoInput) promoInput.value = '';
     if (promoMsgEl) promoMsgEl.hidden = true;
@@ -2827,21 +2980,121 @@
       phone: phoneInput.value.trim()
     };
     state.additionalFields = collected;
-    goToStep(3);
+    proceedToStep3WithNativeInvoice();
   });
+
+  async function removeAppliedPromo() {
+    if (state.paymentConfig.nativeInvoiceSupported && state.activeInvoice?.id && state.appliedPromo?.instanceId) {
+      const activeTok = getActiveClientToken();
+      try {
+        const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(state.activeInvoice.id)}/promo/remove`, {
+          method: 'POST',
+          headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: JSON.stringify({
+            instanceId: state.appliedPromo.instanceId,
+            ...(activeTok ? { clientSessionToken: activeTok } : {})
+          })
+        });
+        const json = await parseJsonSafely(res, 'remove-promo');
+        if (res.ok && json && json.success && json.invoice) {
+          applyInvoiceSnapshot(json.invoice);
+        }
+      } catch {}
+    } else {
+      state.appliedPromo = null;
+    }
+    resetIdempotencyKey();
+    if (promoInput) promoInput.value = '';
+    if (promoMsgEl) promoMsgEl.hidden = true;
+    renderStep3();
+  }
 
   if (enablePromo && promoApplyBtn && promoInput) {
     promoApplyBtn.addEventListener('click', async () => {
       const code = promoInput.value.trim();
       if (!code) {
-        state.appliedPromo = null;
-        promoMsgEl.hidden = true;
-        renderStep3();
+        await removeAppliedPromo();
         return;
       }
       promoApplyBtn.disabled = true;
       try {
         const activeTok = getActiveClientToken();
+
+        // NATIVE SIMPLYBOOK SINGLE-INVOICE PROMO APPLICATION (zero temporary bookings or cancellations!)
+        if (state.paymentConfig.nativeInvoiceSupported) {
+          if (!state.activeInvoice?.id) {
+            try {
+              await ensureNativeConsultationInvoice();
+            } catch (invErr) {
+              if (invErr.requireClientAuth) {
+                state.pendingPromoApply = true;
+                promoMsgEl.style.color = '#7d6b61';
+                promoMsgEl.textContent = invErr.message || 'Please sign in to apply your promo code.';
+                promoMsgEl.hidden = false;
+                openAuthModal(false);
+                return;
+              }
+              promoMsgEl.style.color = '#9e2412';
+              promoMsgEl.textContent = invErr.message;
+              promoMsgEl.hidden = false;
+              return;
+            }
+          }
+
+          // If a different promo is already applied on this invoice, remove it first before applying the new one
+          if (state.appliedPromo?.instanceId && state.appliedPromo.code.toUpperCase() !== code.toUpperCase()) {
+            await fetch(`${proxyBase}/invoice/${encodeURIComponent(state.activeInvoice.id)}/promo/remove`, {
+              method: 'POST',
+              headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+              credentials: 'same-origin',
+              cache: 'no-store',
+              body: JSON.stringify({
+                instanceId: state.appliedPromo.instanceId,
+                ...(activeTok ? { clientSessionToken: activeTok } : {})
+              })
+            }).catch(() => {});
+          }
+
+          const res = await fetch(`${proxyBase}/invoice/${encodeURIComponent(state.activeInvoice.id)}/promo`, {
+            method: 'POST',
+            headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+            credentials: 'same-origin',
+            cache: 'no-store',
+            body: JSON.stringify({
+              code,
+              ...(activeTok ? { clientSessionToken: activeTok } : {})
+            })
+          });
+          const json = await parseJsonSafely(res, 'invoice-promo');
+          if (json && (json.code === 'CLIENT_AUTH_REQUIRED' || json.requireClientAuth)) {
+            state.pendingPromoApply = true;
+            promoMsgEl.style.color = '#7d6b61';
+            promoMsgEl.textContent = json.error || 'Please sign in to apply your promo code.';
+            promoMsgEl.hidden = false;
+            openAuthModal(false);
+            return;
+          }
+          if (!res.ok || !json || !json.success || !json.invoice) {
+            promoMsgEl.style.color = '#9e2412';
+            promoMsgEl.textContent = (json && json.error) || 'Invalid promo code.';
+            promoMsgEl.hidden = false;
+          } else {
+            applyInvoiceSnapshot(json.invoice);
+            resetIdempotencyKey();
+            const appliedCode = state.appliedPromo?.code || code;
+            promoMsgEl.style.color = '#225c1c';
+            promoMsgEl.innerHTML = `Promo <strong>${escapeHtml(appliedCode)}</strong> applied! <button type="button" style="background:none;border:0;color:#9e2412;text-decoration:underline;cursor:pointer;margin-left:6px;" data-sbb-rm-promo>Remove</button>`;
+            promoMsgEl.hidden = false;
+            const rm = promoMsgEl.querySelector('[data-sbb-rm-promo]');
+            if (rm) rm.addEventListener('click', removeAppliedPromo);
+          }
+          renderStep3();
+          return;
+        }
+
+        // Legacy store fallback (stores without Smart Widget API Key / Public REST v2)
         const res = await fetch(`${proxyBase}/validate-promo`, {
           method: 'POST',
           headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -2882,7 +3135,7 @@
           promoMsgEl.innerHTML = `Promo <strong>${escapeHtml(json.discount.code)}</strong> applied! <button type="button" style="background:none;border:0;color:#9e2412;text-decoration:underline;cursor:pointer;margin-left:6px;" data-sbb-rm-promo>Remove</button>`;
           promoMsgEl.hidden = false;
           const rm = promoMsgEl.querySelector('[data-sbb-rm-promo]');
-          if (rm) rm.addEventListener('click', () => { state.appliedPromo = null; resetIdempotencyKey(); promoInput.value = ''; promoMsgEl.hidden = true; renderStep3(); });
+          if (rm) rm.addEventListener('click', removeAppliedPromo);
         } else {
           resetIdempotencyKey();
           promoMsgEl.style.color = '#225c1c';
@@ -2972,6 +3225,7 @@
     if (json.clientSessionToken) saveClientToken(json.clientSessionToken, rememberMe);
     state.clientAuth.checked = true;
     state.clientAuth.authenticated = true;
+    state.clientAuth.hasPublicV2Session = Boolean(json.hasPublicV2Session);
     state.clientAuth.client = json.client || null;
     if (json.client) {
       if (!state.clientData.name && json.client.name) state.clientData.name = json.client.name;
@@ -2980,7 +3234,9 @@
     }
     renderAuthBar();
     const shouldContinue = state.pendingAuthContinue;
+    const shouldCreateInvoice = state.pendingCreateInvoice;
     state.pendingAuthContinue = false;
+    state.pendingCreateInvoice = false;
 
     // If Shopify Plus Multipass URL is provided, preserve full booking state & establish Shopify session before resuming
     if (json.shopifyCustomer?.multipassUrl) {
@@ -3019,13 +3275,18 @@
       const foundPkgs = await refreshEligiblePackagesForSelectedService();
       if (foundPkgs.length > 0 && state.useEligiblePackage) {
         closeAuthModal();
-        if (state.step === 3) renderStep3();
+        if (shouldCreateInvoice && state.step !== 3) goToStep(3);
+        else if (state.step === 3) renderStep3();
         showAlert('ok', `Active package detected: ${foundPkgs[0].packageName} (${foundPkgs[0].remainingCredits} credit${foundPkgs[0].remainingCredits === 1 ? '' : 's'} remaining). Click "Confirm Using Package Credit" to book at $0.00.`);
         return;
       }
     }
 
     closeAuthModal();
+    if (shouldCreateInvoice) {
+      await proceedToStep3WithNativeInvoice();
+      return;
+    }
     if (state.pendingPromoApply) {
       state.pendingPromoApply = false;
       if (promoApplyBtn && promoInput && promoInput.value.trim()) {
@@ -3261,6 +3522,86 @@
 
     let redirecting = false;
     try {
+      // NATIVE SIMPLYBOOK SINGLE-INVOICE PAYMENT (pays the exact invoice created on Step 2 -> Step 3!)
+      if (state.paymentConfig.nativeInvoiceSupported) {
+        if (!state.activeInvoice?.id) {
+          await ensureNativeConsultationInvoice();
+        }
+        const inv = state.activeInvoice;
+        const payRes = await fetch(`${proxyBase}/consultation/invoice/${encodeURIComponent(inv.id)}/pay`, {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            paymentProvider: chosenProvider,
+            serviceId: String(state.selectedService.id),
+            serviceName: String(state.selectedService.name || ''),
+            serviceDuration: state.selectedService.duration ? Number(state.selectedService.duration) : null,
+            providerId: String(state.selectedProvider.id),
+            providerName: String(state.selectedProvider.name || ''),
+            date: state.selectedDate,
+            time: state.selectedTime,
+            bookingId: inv.primaryBookingId || '',
+            bookingCode: inv.primaryBookingCode || '',
+            ...(activeTok ? { clientSessionToken: activeTok } : {})
+          })
+        });
+        const payJson = await parseJsonSafely(payRes, 'consultation-invoice-pay');
+        if (!payJson) {
+          throw new Error('Unable to connect to the payment service right now. Please try again shortly.');
+        }
+        if (payJson.code === 'CLIENT_AUTH_REQUIRED' || payJson.code === 'CLIENT_SESSION_UPGRADE_REQUIRED' || payJson.requireClientAuth) {
+          if (!opts.retriedAfterAuth) {
+            saveClientToken('', false);
+            state.clientAuth.authenticated = false;
+            state.clientAuth.hasPublicV2Session = false;
+            state.clientAuth.client = null;
+            renderAuthBar();
+            setSubmitLoading(false, origText);
+            openAuthModal(true);
+            return;
+          }
+          throw new Error(payJson.error || 'Your session could not be verified. Please sign out and sign in again.');
+        }
+        if (payJson.code === 'INVOICE_EXPIRED' || payJson.code === 'INVOICE_NOT_FOUND') {
+          state.activeInvoice = null;
+          state.appliedPromo = null;
+          throw new Error(payJson.error || 'Your booking reservation has expired. Please choose a time slot again.');
+        }
+        if (!payRes.ok || !payJson.success) {
+          throw new Error(payJson.error || 'Could not start payment for your booking. Please try again.');
+        }
+
+        clearBookingDraft();
+        if (payJson.provider === 'free' && payJson.confirmed) {
+          if (payJson.redirectUrl) {
+            redirecting = true;
+            window.location.href = payJson.redirectUrl;
+            return;
+          }
+          confirmCardEl.innerHTML = `
+            <div style="font-size:40px;color:#225c1c;margin-bottom:8px;">&#10003;</div>
+            <h2 style="margin:0 0 10px;">Booking Confirmed!</h2>
+            <p style="color:#7d6b61;margin:0 0 18px;">A confirmation email has been sent to <strong>${escapeHtml(state.clientData.email || state.clientAuth.client?.email || '')}</strong>.</p>
+            <div style="display:inline-block;background:#FAEAD7;border:1px solid #D3A670;padding:10px 18px;border-radius:10px;font-weight:700;margin-bottom:14px;">
+              Reference: #${escapeHtml(payJson.bookingCode || payJson.bookingId)}
+            </div>
+            <div style="font-size:14.5px;color:#423430;">
+              ${escapeHtml(state.selectedService.name)} &bull; ${escapeHtml(formatDateLong(state.selectedDate))} at ${escapeHtml(formatTimeAmPm(state.selectedTime))}
+            </div>`;
+          goToStep(4);
+          return;
+        }
+        if (payJson.paymentUrl) {
+          redirecting = true;
+          window.location.href = payJson.paymentUrl;
+          return;
+        }
+        throw new Error('Checkout URL was not returned. Please try again.');
+      }
+
+      // Legacy store fallback (stores without Smart Widget API Key / Public REST v2)
       const res = await fetch(`${proxyBase}/book`, {
         method: 'POST',
         cache: 'no-store',
@@ -3437,6 +3778,7 @@
       if (payJson && payJson.success) {
         state.paymentConfig = {
           currency: payJson.currency || 'USD',
+          nativeInvoiceSupported: Boolean(payJson.nativeInvoiceSupported),
           anyConfigured: Boolean(payJson.anyConfigured || payJson.providers?.stripe?.configured || payJson.providers?.paypal?.configured),
           providers: payJson.providers || state.paymentConfig.providers
         };
