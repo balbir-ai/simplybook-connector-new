@@ -120,15 +120,101 @@ function buildPublicV2Headers(companyLogin, token) {
     };
 }
 
-function extractApiError(err, fallback = 'SimplyBook REST API v2 request failed') {
-    const d = err?.response?.data;
-    if (d && typeof d === 'object') {
-        const detail = typeof d.data === 'object' && d.data
-            ? Object.values(d.data).flat().filter(Boolean).join('; ')
-            : '';
-        return [d.message || d.error || fallback, detail].filter(Boolean).join(': ');
+const RAW_HTTP_ERROR_RE = /^Request failed with status code \d+$/i;
+
+function extractRawErrorText(data) {
+    if (!data) return '';
+    if (typeof data === 'string') {
+        const trimmed = data.trim();
+        if (!trimmed) return '';
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (typeof parsed === 'string') return parsed.trim();
+                if (parsed && typeof parsed === 'object') return extractRawErrorText(parsed);
+            } catch {}
+        }
+        // Strip HTML error pages if upstream returned HTML
+        if (/<[a-z][\s\S]*>/i.test(trimmed)) {
+            const plain = trimmed.replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+            return plain.length <= 220 ? plain : '';
+        }
+        return trimmed.slice(0, 260);
     }
-    return err?.message || fallback;
+    if (typeof data === 'object') {
+        const base = String(data.message || data.error || data.error_description || '').trim();
+        const extraSources = [data.data, data.errors];
+        const details = [];
+        for (const src of extraSources) {
+            if (!src) continue;
+            if (typeof src === 'string' && src.trim()) {
+                details.push(src.trim());
+            } else if (Array.isArray(src)) {
+                for (const item of src) {
+                    if (typeof item === 'string' && item.trim()) details.push(item.trim());
+                    else if (item && typeof item === 'object' && item.message) details.push(String(item.message).trim());
+                }
+            } else if (typeof src === 'object') {
+                for (const val of Object.values(src)) {
+                    if (typeof val === 'string' && val.trim()) details.push(val.trim());
+                    else if (Array.isArray(val)) {
+                        for (const v of val) {
+                            if (typeof v === 'string' && v.trim()) details.push(v.trim());
+                        }
+                    }
+                }
+            }
+        }
+        const uniqueDetails = [...new Set(details)].filter((x) => x && x !== base);
+        if (base && uniqueDetails.length) return `${base}: ${uniqueDetails.join('; ')}`;
+        if (base) return base;
+        if (uniqueDetails.length) return uniqueDetails.join('; ');
+    }
+    return '';
+}
+
+function extractApiError(err, fallback = 'SimplyBook REST API v2 request failed') {
+    const rawText = extractRawErrorText(err?.response?.data);
+    if (rawText && !RAW_HTTP_ERROR_RE.test(rawText)) {
+        return rawText;
+    }
+    const errMsg = String(err?.message || '').trim();
+    if (errMsg && !RAW_HTTP_ERROR_RE.test(errMsg)) {
+        return errMsg;
+    }
+    return fallback;
+}
+
+function formatSimplyBookPromotionError(err) {
+    const raw = extractApiError(err, '');
+    const lower = raw.toLowerCase();
+
+    if (!raw || RAW_HTTP_ERROR_RE.test(raw) || lower === 'bad request' || lower === 'invalid or inapplicable promo code') {
+        return 'This coupon code is not valid or cannot be applied to the selected item.';
+    }
+    if (lower.includes('already applied')) {
+        return 'A coupon code is already applied to this order. Remove it first to apply a different code.';
+    }
+    if (lower.includes('could not find') || lower.includes('not found') || lower.includes('does not exist')) {
+        return 'This coupon code is invalid or could not be found.';
+    }
+    if (lower.includes('expired') || lower.includes('not active') || lower.includes('start date')) {
+        return 'This coupon code has expired or is not active yet.';
+    }
+    if (lower.includes('already used') || lower.includes('limit') || lower.includes('exhausted')) {
+        return 'This coupon code has already been used or has reached its usage limit.';
+    }
+    if (lower.includes('can not be applied') || lower.includes('cannot be applied') || lower.includes('not applicable')) {
+        return 'This coupon code cannot be applied to the selected item.';
+    }
+    if (lower.includes('can not be used') || lower.includes('cannot be used') || lower.includes('you can not use')) {
+        return 'This coupon code is not eligible for the selected item or has already been used.';
+    }
+    return raw;
 }
 
 /**
@@ -829,7 +915,15 @@ async function applyPromotionToSimplyBookInvoice(storeConfig, clientPublicV2Toke
         return { invoice: summary, rawInvoice: res.data };
     } catch (err) {
         const status = err?.response?.status;
-        const wrapped = new Error(extractApiError(err, 'Invalid or inapplicable promo code'));
+        const rawPreview = extractRawErrorText(err?.response?.data) || err?.message || '';
+        console.warn(
+            `[SimplyBook Promo:${company}] POST /public/invoice/promotion/id/${invoiceId} rejected (HTTP ${status || 'ERR'}):`,
+            rawPreview
+        );
+        const friendlyMessage = status === 401
+            ? 'Your session has expired. Please sign in again to apply your coupon code.'
+            : formatSimplyBookPromotionError(err);
+        const wrapped = new Error(friendlyMessage);
         wrapped.statusCode = status === 401 ? 401 : 422;
         if (status === 401) wrapped.code = 'CLIENT_AUTH_REQUIRED';
         else wrapped.code = 'INVALID_COUPON';
