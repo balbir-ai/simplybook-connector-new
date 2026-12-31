@@ -205,8 +205,8 @@ function renderSettingsPage(shop) {
         </div>
 
         <hr style="border:0;border-top:1px solid #e1e3e5;margin:18px 0 14px;" />
-        <h3 style="margin:0 0 4px;font-size:14.5px;">SimplyBook Admin REST API v2 (Required for Native Package Activation)</h3>
-        <p class="desc" style="margin-bottom:12px;">Required so Stripe/PayPal package purchases activate natively in SimplyBook's <strong>Packages report</strong> (<code>PUT /admin/invoices/{id}/accept-payment</code>) and scheduled DataCX events read live SimplyBook appointments. Recommended: generate a dedicated <strong>API User Key</strong> (<code>api_user_key_...</code>) in SimplyBook <em>Settings &rarr; API User Keys</em> (bypasses 2FA/IP checks).</p>
+        <h3 style="margin:0 0 4px;font-size:14.5px;">SimplyBook Admin REST API v2 (Optional — Not Required for Native SimplyBook Payments)</h3>
+        <p class="desc" style="margin-bottom:12px;">When Stripe/PayPal are configured inside SimplyBook <em>Accept Payments</em>, package checkout, payment confirmation, activation, and credit redemption run natively via Public REST API v2 with <strong>zero Admin credentials required</strong>. Configure Admin credentials below only if you want optional Admin fallback or Admin booking sync.</p>
         <div class="grid">
           <div class="field">
             <label for="simplybookAdminLogin">SimplyBook Admin User Login</label>

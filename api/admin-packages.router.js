@@ -33,6 +33,7 @@ const {
     previewAutomationTimeline,
     seedRecommendedProgramRules,
     seedRecommendedConsultationRules,
+    syncAutomationConfigToDatacx,
     handlePackageStatusChange
 } = require('./scheduler.service');
 const { PUBLIC_BASE_URL, authenticateAdminEntry, requireAdminApiAuth } = require('./shopify');
@@ -185,6 +186,7 @@ function renderAutomationPage(shop) {
             <select id="filterService"><option value="">All Services</option></select>
           </div>
           <div style="margin-left:auto;" class="actions-row">
+            <button type="button" class="btn-sec" id="syncConfigDatacxBtn">Sync Config to DataCX</button>
             <button type="button" class="btn-sec" id="seedPkgTemplatesBtn">Load 3-Month &amp; 6-Month Templates</button>
             <button type="button" class="btn-sec hidden" id="seedConsTemplatesBtn">Load Consultation Templates</button>
             <button type="button" class="btn" id="newRuleBtn">+ Create Event Rule</button>
@@ -321,11 +323,11 @@ function renderAutomationPage(shop) {
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <div>
-            <h2>Scheduled Event Queue</h2>
-            <p class="desc" style="margin:0;">Persistent day-wise queue processed automatically via cron with fresh live credits and appointment data.</p>
+            <h2>DataCX Event Delivery &amp; Config Sync (Brevo-Managed Automation)</h2>
+            <p class="desc" style="margin:0;">Day-wise backend timers are disabled — Brevo manages scheduled automations using the rules, live credits, and lifecycle events delivered to DataCX on purchase, confirmation, reschedule, cancellation, and config sync.</p>
           </div>
           <div class="actions-row">
-            <button type="button" class="btn-sec" id="runSchedulerBtn">Run Due Events Now</button>
+            <button type="button" class="btn-sec" id="runSchedulerBtn">Sync Config Now</button>
             <button type="button" class="btn-sec" id="refreshLogsBtn">Refresh</button>
           </div>
         </div>
@@ -987,15 +989,19 @@ function renderAutomationPage(shop) {
       box.classList.remove('hidden');
     };
 
+    async function triggerConfigSync() {
+      try {
+        const res = await api('/api/admin/automation/sync-config', { method: 'POST' });
+        await loadQueueAndLogs();
+        showAlert(res.success ? 'ok' : 'err', res.success
+          ? ('Synced ' + (res.rulesCount || 0) + ' editable rule(s) to DataCX for Brevo!')
+          : ('Config sync failed: ' + (res.delivery?.error || 'Unknown error')));
+      } catch (e) { showAlert('err', e.message); }
+    }
+    document.getElementById('syncConfigDatacxBtn').addEventListener('click', triggerConfigSync);
     document.getElementById('refreshPurchasesBtn').addEventListener('click', loadPurchases);
     document.getElementById('refreshLogsBtn').addEventListener('click', loadQueueAndLogs);
-    document.getElementById('runSchedulerBtn').addEventListener('click', async () => {
-      try {
-        const res = await api('/api/admin/automation/run-scheduler', { method: 'POST' });
-        await loadQueueAndLogs();
-        showAlert('ok', 'Scheduler ran: processed=' + res.processed + ', sent=' + res.sent + ', skipped=' + res.skipped + ', failed=' + res.failed);
-      } catch (e) { showAlert('err', e.message); }
-    });
+    document.getElementById('runSchedulerBtn').addEventListener('click', triggerConfigSync);
 
     (async () => {
       await loadCatalogAndSettings();
@@ -1075,7 +1081,15 @@ function createAdminPackagesRouter(rpcDeps) {
     router.post('/api/admin/automation/rules', requireAdminApiAuth, async (req, res) => {
         try {
             const rule = await saveAutomationRule(req.adminShop, req.body || {});
-            return res.json({ success: true, rule });
+            const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+            const catalog = await loadStoreCatalog(storeConfig).catch(() => ({ packages: [], services: [] }));
+            const configSync = await syncAutomationConfigToDatacx(storeConfig, {
+                packages: catalog.packages,
+                services: catalog.services,
+                reason: 'rule_saved',
+                allowWhenDisabled: false
+            }).catch(() => null);
+            return res.json({ success: true, rule, configSync: configSync ? { synced: configSync.success, skippedDisabled: configSync.skippedDisabled } : null });
         } catch (error) {
             return res.status(400).json({ success: false, error: error.message });
         }
@@ -1085,6 +1099,14 @@ function createAdminPackagesRouter(rpcDeps) {
         try {
             const deleted = await deleteAutomationRule(req.adminShop, req.params.ruleId);
             if (!deleted) return res.status(404).json({ success: false, error: 'Rule not found.' });
+            const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+            const catalog = await loadStoreCatalog(storeConfig).catch(() => ({ packages: [], services: [] }));
+            await syncAutomationConfigToDatacx(storeConfig, {
+                packages: catalog.packages,
+                services: catalog.services,
+                reason: 'rule_deleted',
+                allowWhenDisabled: false
+            }).catch(() => null);
             return res.json({ success: true });
         } catch (error) {
             return res.status(500).json({ success: false, error: error.message });
@@ -1094,11 +1116,17 @@ function createAdminPackagesRouter(rpcDeps) {
     router.post('/api/admin/automation/rules/seed-templates', requireAdminApiAuth, async (req, res) => {
         try {
             const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
-            const { packages } = await loadStoreCatalog(storeConfig);
+            const { packages, services } = await loadStoreCatalog(storeConfig);
             if (!packages.length) {
                 return res.status(400).json({ success: false, error: 'No active SimplyBook packages found to generate rules for.' });
             }
             const created = await seedRecommendedProgramRules(req.adminShop, packages);
+            await syncAutomationConfigToDatacx(storeConfig, {
+                packages,
+                services,
+                reason: 'templates_seeded',
+                allowWhenDisabled: false
+            }).catch(() => null);
             return res.json({ success: true, createdCount: created.length, rules: created });
         } catch (error) {
             return res.status(500).json({ success: false, error: error.message });
@@ -1108,7 +1136,34 @@ function createAdminPackagesRouter(rpcDeps) {
     router.post('/api/admin/automation/rules/seed-consultation-templates', requireAdminApiAuth, async (req, res) => {
         try {
             const created = await seedRecommendedConsultationRules(req.adminShop);
+            const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+            const catalog = await loadStoreCatalog(storeConfig).catch(() => ({ packages: [], services: [] }));
+            await syncAutomationConfigToDatacx(storeConfig, {
+                packages: catalog.packages,
+                services: catalog.services,
+                reason: 'consultation_templates_seeded',
+                allowWhenDisabled: false
+            }).catch(() => null);
             return res.json({ success: true, createdCount: created.length, rules: created });
+        } catch (error) {
+            return res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    // Explicit manual sync of editable rules/days/properties to DataCX (tagged is_test_event when Safe Test or explicit test)
+    router.post('/api/admin/automation/sync-config', requireAdminApiAuth, async (req, res) => {
+        try {
+            const storeConfig = await getStoreSettings(req.adminShop, { allowEnvFallback: false });
+            const catalog = await loadStoreCatalog(storeConfig).catch(() => ({ packages: [], services: [] }));
+            const isTest = !storeConfig.datacxEnabled;
+            const result = await syncAutomationConfigToDatacx(storeConfig, {
+                packages: catalog.packages,
+                services: catalog.services,
+                reason: 'manual_admin_sync',
+                isTest,
+                allowWhenDisabled: true
+            });
+            return res.json({ success: result.success, ...result });
         } catch (error) {
             return res.status(500).json({ success: false, error: error.message });
         }

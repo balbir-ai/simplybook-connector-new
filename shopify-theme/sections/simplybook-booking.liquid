@@ -1595,6 +1595,9 @@
     idempotencyKey: null,
     isSubmitting: false,
     packageRedemption: null,
+    eligiblePackages: [],
+    selectedEligiblePackage: null,
+    useEligiblePackage: true,
     companyTimezone: null,
     tzIntervalId: null,
     clientAuth: {
@@ -1652,7 +1655,10 @@
           saveClientToken('', false);
           state.clientAuth.authenticated = false;
           state.clientAuth.client = null;
+          state.eligiblePackages = [];
+          state.selectedEligiblePackage = null;
           renderAuthBar();
+          if (state.step === 3) renderStep3();
           fetch(`${proxyBase}/client/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
         });
       }
@@ -1702,12 +1708,46 @@
         state.clientAuth.clientLoginRequired = Boolean(json.clientLoginRequired);
         state.clientAuth.companyName = json.companyName || '';
         state.clientAuth.client = json.client || null;
-        if (!state.clientAuth.authenticated) saveClientToken('', false);
+        if (!state.clientAuth.authenticated) {
+          saveClientToken('', false);
+          state.eligiblePackages = [];
+          state.selectedEligiblePackage = null;
+        }
         if (companyNameEl && json.companyName) companyNameEl.textContent = json.companyName;
         renderAuthBar();
+        if (state.clientAuth.authenticated && state.selectedService && !state.packageRedemption) {
+          refreshEligiblePackagesForSelectedService();
+        }
       }
     } catch {}
     return state.clientAuth;
+  }
+
+  async function refreshEligiblePackagesForSelectedService() {
+    if (state.packageRedemption || !state.selectedService?.id || !state.clientAuth.authenticated) {
+      state.eligiblePackages = [];
+      state.selectedEligiblePackage = null;
+      return [];
+    }
+    try {
+      const url = withClientTokenQuery(`${proxyBase}/client/eligible-packages?serviceId=${encodeURIComponent(state.selectedService.id)}`);
+      const res = await fetch(url, { headers: clientAuthHeaders(), credentials: 'same-origin', cache: 'no-store' });
+      const json = await parseJsonSafely(res, 'eligible-packages');
+      if (json && json.success && Array.isArray(json.packages) && json.packages.length > 0) {
+        state.eligiblePackages = json.packages;
+        const stillValid = state.selectedEligiblePackage
+          ? json.packages.find((p) => String(p.packageInstanceId) === String(state.selectedEligiblePackage.packageInstanceId))
+          : null;
+        state.selectedEligiblePackage = stillValid || json.packages[0];
+      } else {
+        state.eligiblePackages = [];
+        state.selectedEligiblePackage = null;
+      }
+      if (state.step === 3) renderStep3();
+      return state.eligiblePackages;
+    } catch {
+      return [];
+    }
   }
   function openAuthModal(autoContinue = true) {
     state.pendingAuthContinue = autoContinue;
@@ -2482,7 +2522,10 @@
       urlCategory ||
       (svc?._sessionType === 'online' ? 'Online' : 'In-Person');
 
-    if (promoWrapEl) promoWrapEl.hidden = Boolean(pkgRed);
+    const activeAutoPkg = !pkgRed && state.selectedEligiblePackage ? state.selectedEligiblePackage : null;
+    const usingAutoPkg = Boolean(activeAutoPkg && state.useEligiblePackage);
+
+    if (promoWrapEl) promoWrapEl.hidden = Boolean(pkgRed || usingAutoPkg);
 
     if (pkgRed) {
       const remLabel = pkgRed.requiresLogin || pkgRed.service.remainingCredits === null
@@ -2500,6 +2543,37 @@
       state.selectedGateway = 'package_credit';
       gatewayAreaEl.innerHTML = `<div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;"><strong>Covered by your ${escapeHtml(pkgRed.purchase.packageName)}.</strong> Your SimplyBook package credit will be applied natively—no additional payment is required.</div>`;
       submitTextEl.textContent = pkgRed.requiresLogin ? 'Sign In & Confirm Using Package' : 'Confirm Using Package Credit';
+      submitBtn.disabled = state.isSubmitting;
+      return;
+    }
+
+    if (usingAutoPkg) {
+      sumLinesEl.innerHTML = `
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Active Package:</span><span class="sbb-summary-val">${escapeHtml(activeAutoPkg.packageName)}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryDate)}</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(state.selectedDate))}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryTime)}</span><span class="sbb-summary-val">${escapeHtml(formatTimeAmPm(state.selectedTime))}${state.companyTimezone ? ` (${escapeHtml(state.companyTimezone.replace(/_/g, ' '))})` : ''}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">${escapeHtml(copy.summaryProvider)}</span><span class="sbb-summary-val">${escapeHtml(state.selectedProvider?.name || '-')}</span></div>
+        <div class="sbb-summary-line"><span class="sbb-summary-label">Credits:</span><span class="sbb-summary-val">${escapeHtml(`${activeAutoPkg.remainingCredits} of ${activeAutoPkg.totalCredits} remaining`)}</span></div>
+        ${activeAutoPkg.expiryDate ? `<div class="sbb-summary-line"><span class="sbb-summary-label">Valid Through:</span><span class="sbb-summary-val">${escapeHtml(formatDateSummary(activeAutoPkg.expiryDate))}</span></div>` : ''}
+      `;
+      sumTotalEl.textContent = '$0.00';
+      state.selectedGateway = 'package_credit';
+      gatewayAreaEl.innerHTML = `
+        <div class="sbb-pay-notice" style="background:#e8f4e2;border-color:#a8d297;color:#20521a;">
+          <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin:0;">
+            <input type="checkbox" data-sbb-use-pkg checked style="margin-top:3px;width:16px;height:16px;accent-color:#423430;flex-shrink:0;" />
+            <span><strong>Covered by your active ${escapeHtml(activeAutoPkg.packageName)}</strong> (${escapeHtml(String(activeAutoPkg.remainingCredits))} of ${escapeHtml(String(activeAutoPkg.totalCredits))} credits remaining). No additional payment is required.</span>
+          </label>
+        </div>`;
+      const usePkgCb = gatewayAreaEl.querySelector('[data-sbb-use-pkg]');
+      if (usePkgCb) {
+        usePkgCb.addEventListener('change', () => {
+          state.useEligiblePackage = Boolean(usePkgCb.checked);
+          resetIdempotencyKey();
+          renderStep3();
+        });
+      }
+      submitTextEl.textContent = 'Confirm Using Package Credit';
       submitBtn.disabled = state.isSubmitting;
       return;
     }
@@ -2576,10 +2650,29 @@
         </label>`);
     }
 
+    const autoPkgToggleHtml = activeAutoPkg
+      ? `<div class="sbb-pay-notice" style="background:#f5f0e6;border-color:#d3a670;color:#423430;margin-bottom:12px;">
+           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin:0;">
+             <input type="checkbox" data-sbb-use-pkg style="margin-top:3px;width:16px;height:16px;accent-color:#423430;flex-shrink:0;" />
+             <span>Use 1 credit from my active <strong>${escapeHtml(activeAutoPkg.packageName)}</strong> (${escapeHtml(String(activeAutoPkg.remainingCredits))} remaining) — $0.00</span>
+           </label>
+         </div>`
+      : '';
+
     const singleClass = cards.length === 1 ? ' is-single' : '';
     gatewayAreaEl.innerHTML = `
+      ${autoPkgToggleHtml}
       <div class="sbb-pay-method-heading">Payment method</div>
       <div class="sbb-gateway-cards${singleClass}" role="radiogroup" aria-label="Payment method">${cards.join('')}</div>`;
+
+    const usePkgCbOff = gatewayAreaEl.querySelector('[data-sbb-use-pkg]');
+    if (usePkgCbOff) {
+      usePkgCbOff.addEventListener('change', () => {
+        state.useEligiblePackage = Boolean(usePkgCbOff.checked);
+        resetIdempotencyKey();
+        renderStep3();
+      });
+    }
 
     gatewayAreaEl.querySelectorAll('input[type="radio"]').forEach((r) => {
       r.addEventListener('change', () => {
@@ -2628,6 +2721,9 @@
       const urlPerfId = new URLSearchParams(window.location.search).get('performer_id');
       const chosen = state.performers.find((p) => String(p.id) === String(urlPerfId)) || state.performers[0];
       await selectProvider(chosen);
+      if (state.clientAuth.authenticated && !state.packageRedemption) {
+        refreshEligiblePackagesForSelectedService();
+      }
     } catch (err) {
       showAlert('err', err.message);
     }
@@ -2884,6 +2980,17 @@
       } catch {}
     }
 
+    // If customer signed in on the regular consultation page, check if they own an active SimplyBook package covering this service!
+    if (!state.packageRedemption && state.selectedService?.id) {
+      const foundPkgs = await refreshEligiblePackagesForSelectedService();
+      if (foundPkgs.length > 0 && state.useEligiblePackage) {
+        closeAuthModal();
+        if (state.step === 3) renderStep3();
+        showAlert('ok', `Active package detected: ${foundPkgs[0].packageName} (${foundPkgs[0].remainingCredits} credit${foundPkgs[0].remainingCredits === 1 ? '' : 's'} remaining). Click "Confirm Using Package Credit" to book at $0.00.`);
+        return;
+      }
+    }
+
     closeAuthModal();
     if (shouldContinue) {
       await executeBookingPayment({ retriedAfterAuth: true });
@@ -2998,18 +3105,22 @@
     showAlert(null, '');
     const activeTok = getActiveClientToken();
 
-    if (state.packageRedemption) {
+    const usingAutoPkg = Boolean(!state.packageRedemption && state.selectedEligiblePackage && state.useEligiblePackage);
+    if (state.packageRedemption || usingAutoPkg) {
       if (!state.idempotencyKey) resetIdempotencyKey();
       const origText = submitTextEl.textContent;
       setSubmitLoading(true, 'Confirming with package credit...');
       try {
+        const pkgBody = state.packageRedemption
+          ? { pkgToken: state.packageRedemption.token }
+          : { packageInstanceId: String(state.selectedEligiblePackage.packageInstanceId) };
         const res = await fetch(`${proxyBase}/package-booking/redeem`, {
           method: 'POST',
           cache: 'no-store',
           credentials: 'same-origin',
           headers: clientAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
-            pkgToken: state.packageRedemption.token,
+            ...pkgBody,
             eventId: String(state.selectedService.id),
             unitId: String(state.selectedProvider.id),
             date: state.selectedDate,
@@ -3039,10 +3150,12 @@
         }
 
         clearBookingDraft();
+        const pkgLabel = json.packageName || state.packageRedemption?.purchase?.packageName || state.selectedEligiblePackage?.packageName || 'Your Package';
+        const totalCred = json.totalCredits ?? state.packageRedemption?.service?.totalCredits ?? state.selectedEligiblePackage?.totalCredits ?? '';
         confirmCardEl.innerHTML = `
           <div style="font-size:40px;color:#225c1c;margin-bottom:8px;">&#10003;</div>
           <h2 style="margin:0 0 10px;">Appointment Confirmed!</h2>
-          <p style="color:#7d6b61;margin:0 0 16px;">Your consultation under <strong>${escapeHtml(json.packageName || state.packageRedemption.purchase.packageName)}</strong> has been confirmed using 1 package credit ($0.00 charged).</p>
+          <p style="color:#7d6b61;margin:0 0 16px;">Your consultation under <strong>${escapeHtml(pkgLabel)}</strong> has been confirmed using 1 package credit ($0.00 charged).</p>
           <div style="display:inline-block;background:#FAEAD7;border:1px solid #D3A670;padding:10px 18px;border-radius:10px;font-weight:700;margin-bottom:14px;">
             Reference: #${escapeHtml(json.bookingCode || json.bookingId)}
           </div>
@@ -3051,7 +3164,7 @@
             ${escapeHtml(formatDateLong(state.selectedDate))} at ${escapeHtml(formatTimeAmPm(state.selectedTime))}
           </div>
           <div style="font-size:13.5px;color:#20521a;font-weight:600;">
-            Remaining Credits for ${escapeHtml(json.serviceName || state.selectedService.name)}: ${escapeHtml(String(json.remainingCredits))} of ${escapeHtml(String(json.totalCredits ?? state.packageRedemption.service.totalCredits))}
+            Remaining Credits for ${escapeHtml(json.serviceName || state.selectedService.name)}: ${escapeHtml(String(json.remainingCredits))}${totalCred !== '' ? ` of ${escapeHtml(String(totalCred))}` : ''}
           </div>`;
         goToStep(4);
       } catch (err) {

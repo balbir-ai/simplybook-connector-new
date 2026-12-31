@@ -18,11 +18,13 @@ const {
 const {
     addDaysIso,
     calculateCalendarExpiryDate,
-    fetchLiveSimplyBookPackageState
+    fetchLiveSimplyBookPackageState,
+    buildDynamicBookingUrls
 } = require('./simplybook-packages.service');
 const {
     buildDatacxTrackPayload,
     buildConsultationDatacxPayload,
+    buildAutomationConfigPayload,
     sendDatacxEvent
 } = require('./datacx.service');
 
@@ -206,65 +208,147 @@ function computeRuleScheduleEntries(rule, purchase, { redemption = null } = {}) 
     return entries;
 }
 
-/**
- * Enqueues all applicable automation rules when a package is activated, and
- * immediately dispatches Day 0 / package_activated events if due now.
- */
-async function scheduleEventsForPackagePurchase(storeConfig, purchase, { dispatchImmediate = true } = {}) {
-    const shop = storeConfig.shop || purchase.shop;
-    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
-    const created = [];
+function buildPackageScheduleSnapshot(storeConfig, purchase, rules = [], credits = []) {
+    const urls = buildDynamicBookingUrls(storeConfig, purchase, credits);
+    const configuredRules = [];
+    const programSchedule = [];
 
     for (const rule of rules) {
         if (!ruleMatchesPackage(rule, purchase.packageId)) continue;
-        if (!['purchase_date', 'package_start_date', 'package_activated'].includes(rule.triggerReference)) {
-            continue;
-        }
+        configuredRules.push({
+            rule_id: rule.id,
+            name: rule.name,
+            event_name: rule.eventName,
+            trigger_reference: rule.triggerReference || 'package_start_date',
+            configured_days: Array.isArray(rule.dayOffsets) ? rule.dayOffsets : [],
+            service_id: rule.serviceId ? String(rule.serviceId) : null,
+            responsible_team: rule.responsibleTeam || '',
+            custom_properties: Array.isArray(rule.propertyMappings) ? rule.propertyMappings : []
+        });
 
-        const entries = computeRuleScheduleEntries(rule, purchase);
-        for (const entry of entries) {
-            const dedupeKey = `${shop}:${purchase.id}:${rule.id}:day:${entry.programDay}`;
-            const { inserted, event } = await enqueueScheduledEvent({
-                shop,
-                purchaseId: purchase.id,
-                ruleId: rule.id,
-                redemptionId: null,
-                dedupeKey,
-                eventName: rule.eventName,
-                programDay: entry.programDay,
-                scheduledDate: entry.scheduledDate,
-                scheduledFor: entry.scheduledFor
-            });
-            if (inserted && event) {
-                created.push(event);
+        if (['purchase_date', 'package_start_date', 'package_activated'].includes(rule.triggerReference)) {
+            const entries = computeRuleScheduleEntries(rule, purchase);
+            for (const entry of entries) {
+                const targetUrl = (rule.serviceId && urls.byServiceId[String(rule.serviceId)]) || urls.primaryUrl || '';
+                programSchedule.push({
+                    day: entry.programDay,
+                    scheduled_date: entry.scheduledDate,
+                    event_name: rule.eventName,
+                    rule_name: rule.name,
+                    trigger_reference: rule.triggerReference,
+                    service_id: rule.serviceId ? String(rule.serviceId) : null,
+                    booking_url: rule.includeBookingUrls === false ? '' : targetUrl,
+                    responsible_team: rule.responsibleTeam || '',
+                    after_expiry: Boolean(entry.afterExpiry)
+                });
             }
         }
     }
 
-    let dispatched = { processed: 0, sent: 0, failed: 0, skipped: 0 };
-    if (dispatchImmediate && created.some((e) => new Date(e.scheduledFor).getTime() <= Date.now())) {
-        dispatched = await processDueScheduledEvents({ shop, limit: 50, checkLifecycleTransitions: false });
+    programSchedule.sort((a, b) => a.day - b.day || String(a.event_name).localeCompare(String(b.event_name)));
+    return { configuredRules, programSchedule };
+}
+
+/**
+ * Immediately dispatches the package purchase & activation event(s) to DataCX with full
+ * live SimplyBook credits, dynamic booking URLs, and the store's editable rule configuration
+ * (`configured_automation_rules` + `program_schedule`).
+ *
+ * NOTE: Does NOT enqueue future day-wise backend timers — Brevo handles all day-wise
+ * communication automations using the structured DataCX properties!
+ */
+async function scheduleEventsForPackagePurchase(storeConfig, purchase, {
+    dispatchImmediate = true,
+    liveCredits = null,
+    creditsSource = 'simplybook_native'
+} = {}) {
+    const shop = storeConfig.shop || purchase.shop;
+    const allPkgRules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
+    const matchingRules = allPkgRules.filter((r) => ruleMatchesPackage(r, purchase.packageId));
+
+    let credits = liveCredits;
+    let resolvedSource = creditsSource;
+    let redemptions = [];
+    if (!credits) {
+        const sbState = await fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null);
+        credits = sbState?.liveCredits || [];
+        resolvedSource = sbState?.creditsSource || 'simplybook_snapshot';
+        redemptions = Array.isArray(sbState?.liveAppointments) ? sbState.liveAppointments : [];
     }
 
-    return { scheduledCount: created.length, scheduledEvents: created, dispatched };
+    const { configuredRules, programSchedule } = buildPackageScheduleSnapshot(storeConfig, purchase, matchingRules, credits);
+
+    // Pick immediate purchase / Day-0 rules (or fall back to default `package_purchased` event if no rules exist yet)
+    const immediateRules = matchingRules.filter((r) =>
+        r.triggerReference === 'package_activated' ||
+        (
+            (r.triggerReference === 'purchase_date' || r.triggerReference === 'package_start_date') &&
+            Array.isArray(r.dayOffsets) &&
+            r.dayOffsets.map(Number).includes(0)
+        )
+    );
+
+    const targets = immediateRules.length > 0
+        ? immediateRules
+        : [{ id: null, eventName: 'package_purchased', triggerReference: 'package_activated', dayOffsets: [0], responsibleTeam: 'SimplyBook / Brevo', includeBookingUrls: true, propertyMappings: [] }];
+
+    const todayStr = getTodayInTimezone(purchase.storeTimezone);
+    let sent = 0;
+    let failed = 0;
+
+    if (dispatchImmediate) {
+        for (const rule of targets) {
+            const payload = buildDatacxTrackPayload({
+                eventName: rule.eventName || 'package_purchased',
+                storeConfig,
+                purchase,
+                credits,
+                creditsSource: resolvedSource,
+                redemptions,
+                rule,
+                programDay: 0,
+                scheduledDate: purchase.purchaseDate || todayStr,
+                configuredRules,
+                programSchedule
+            });
+            const res = await sendDatacxEvent({
+                storeConfig,
+                payload,
+                purchaseId: purchase.id,
+                ruleId: rule.id || null
+            });
+            if (res.success) sent += 1;
+            else failed += 1;
+        }
+    }
+
+    return {
+        timersDisabled: true,
+        managedBy: 'brevo',
+        scheduledCount: 0,
+        configuredRulesCount: configuredRules.length,
+        programScheduleCount: programSchedule.length,
+        dispatched: { processed: targets.length, sent, failed, skipped: 0 }
+    };
 }
 
 /**
  * Dispatches immediate lifecycle events for a package (appointment_booked,
  * booking_rescheduled, booking_cancelled, booking_completed, package_credits_updated,
- * package_expired, package_cancelled, package_refunded) using live credits & appointments.
+ * package_expired, package_cancelled, package_refunded) using live SimplyBook credits & appointments.
  */
 async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference, {
     redemption = null,
     credits = null,
     creditsSource = null,
     redemptions = null,
-    dedupeSuffix = null
+    dedupeSuffix = null,
+    fallbackEventName = null
 } = {}) {
     if (!storeConfig || !purchase) return { dispatched: 0, sent: 0 };
     const shop = storeConfig.shop || purchase.shop;
-    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
-    const matchingRules = rules.filter((rule) => {
+    const allPkgRules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
+    const matchingRules = allPkgRules.filter((rule) => {
         if (!ruleMatchesPackage(rule, purchase.packageId)) return false;
         if (rule.triggerReference !== triggerReference) return false;
         if (rule.serviceId && redemption?.serviceId && String(rule.serviceId) !== String(redemption.serviceId)) {
@@ -273,7 +357,19 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
         return true;
     });
 
-    if (matchingRules.length === 0) {
+    const defaultLifecycleEventNames = {
+        appointment_booked: 'package_booking_confirmed',
+        booking_rescheduled: 'package_booking_rescheduled',
+        booking_cancelled: 'package_booking_cancelled',
+        booking_completed: 'package_booking_completed'
+    };
+    const targets = matchingRules.length > 0
+        ? matchingRules
+        : (fallbackEventName || defaultLifecycleEventNames[triggerReference]
+            ? [{ id: null, eventName: fallbackEventName || defaultLifecycleEventNames[triggerReference], triggerReference, dayOffsets: [], responsibleTeam: 'SimplyBook / Brevo', includeBookingUrls: true, propertyMappings: [] }]
+            : []);
+
+    if (targets.length === 0) {
         return { dispatched: 0, sent: 0 };
     }
 
@@ -296,93 +392,46 @@ async function emitPackageLifecycleEvent(storeConfig, purchase, triggerReference
         }
     }
 
+    const { configuredRules, programSchedule } = buildPackageScheduleSnapshot(storeConfig, purchase, allPkgRules, liveCredits);
     const todayStr = getTodayInTimezone(purchase.storeTimezone);
     let sent = 0;
 
-    for (const rule of matchingRules) {
-        const suffix = dedupeSuffix || `${redemption?.id || 'pkg'}:${triggerReference}:${redemption?.appointmentDate || todayStr}:${redemption?.appointmentTime || ''}`;
-        const dedupeKey = `${shop}:${purchase.id}:${rule.id}:lc:${suffix}`;
-        const { inserted, event } = await enqueueScheduledEvent({
-            shop,
-            purchaseId: purchase.id,
-            ruleId: rule.id,
-            redemptionId: redemption?.id || null,
-            dedupeKey,
+    for (const rule of targets) {
+        const payload = buildDatacxTrackPayload({
             eventName: rule.eventName,
+            storeConfig,
+            purchase,
+            credits: liveCredits,
+            creditsSource: liveCreditsSource,
+            redemption,
+            redemptions: liveRedemptions,
+            rule,
             programDay: null,
             scheduledDate: todayStr,
-            scheduledFor: new Date().toISOString()
+            configuredRules,
+            programSchedule
         });
-
-        if (inserted && event) {
-            const payload = buildDatacxTrackPayload({
-                eventName: rule.eventName,
-                storeConfig,
-                purchase,
-                credits: liveCredits,
-                creditsSource: liveCreditsSource,
-                redemption,
-                redemptions: liveRedemptions,
-                rule,
-                programDay: null,
-                scheduledDate: todayStr
-            });
-            const res = await sendDatacxEvent({
-                storeConfig,
-                payload,
-                scheduledEventId: event.id,
-                purchaseId: purchase.id,
-                ruleId: rule.id
-            });
-            await updateScheduledEventStatus(event.id, {
-                status: res.success ? 'sent' : 'failed',
-                attempts: 1,
-                sentAt: res.success ? new Date().toISOString() : null,
-                lastError: res.error || null
-            });
-            if (res.success) sent += 1;
-        }
+        const res = await sendDatacxEvent({
+            storeConfig,
+            payload,
+            purchaseId: purchase.id,
+            ruleId: rule.id || null
+        });
+        if (res.success) sent += 1;
     }
 
-    return { dispatched: matchingRules.length, sent };
+    return { dispatched: targets.length, sent };
 }
 
 /**
- * Enqueues appointment_date rules and dispatches appointment_booked + package_credits_updated
- * lifecycle events using LIVE SimplyBook native credits & appointments.
+ * Immediately dispatches booking confirmation & updated credit events to DataCX
+ * using LIVE SimplyBook native credits & appointments (no day-wise backend timers!).
  */
 async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
     dispatchImmediate = true,
     liveCredits = null,
     creditsSource = 'simplybook_native'
 } = {}) {
-    const shop = storeConfig.shop || purchase.shop;
-    const rules = await listAutomationRules(shop, { enabledOnly: true, ruleScope: 'package' });
-    const created = [];
-
-    for (const rule of rules) {
-        if (!ruleMatchesPackage(rule, purchase.packageId)) continue;
-        if (rule.serviceId && String(rule.serviceId) !== String(redemption.serviceId)) continue;
-        if (rule.triggerReference !== 'appointment_date') continue;
-
-        const entries = computeRuleScheduleEntries(rule, purchase, { redemption });
-        for (const entry of entries) {
-            const dedupeKey = `${shop}:${purchase.id}:${rule.id}:red:${redemption.id}:day:${entry.programDay}`;
-            const { inserted, event } = await enqueueScheduledEvent({
-                shop,
-                purchaseId: purchase.id,
-                ruleId: rule.id,
-                redemptionId: redemption.id,
-                dedupeKey,
-                eventName: rule.eventName,
-                programDay: entry.programDay,
-                scheduledDate: entry.scheduledDate,
-                scheduledFor: entry.scheduledFor
-            });
-            if (inserted && event) created.push(event);
-        }
-    }
-
     const [sbState, localReds] = await Promise.all([
         liveCredits ? Promise.resolve(null) : fetchLiveSimplyBookPackageState(storeConfig, purchase).catch(() => null),
         listPackageRedemptions(purchase.id)
@@ -393,31 +442,70 @@ async function scheduleEventsForAppointment(storeConfig, purchase, redemption, {
         ? sbState.liveAppointments
         : localReds;
 
-    const bookedLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'appointment_booked', {
-        redemption,
-        credits,
-        creditsSource: resolvedSource,
-        redemptions,
-        dedupeSuffix: `booked:${redemption.id}`
-    });
-    const creditsLifecycle = await emitPackageLifecycleEvent(storeConfig, purchase, 'package_credits_updated', {
-        redemption,
-        credits,
-        creditsSource: resolvedSource,
-        redemptions,
-        dedupeSuffix: `credits:${redemption.id}:booked`
-    });
+    const bookedLifecycle = dispatchImmediate
+        ? await emitPackageLifecycleEvent(storeConfig, purchase, 'appointment_booked', {
+            redemption,
+            credits,
+            creditsSource: resolvedSource,
+            redemptions,
+            dedupeSuffix: `booked:${redemption.id}`,
+            fallbackEventName: 'package_booking_confirmed'
+        })
+        : { dispatched: 0, sent: 0 };
 
-    let dispatched = { processed: 0, sent: 0, failed: 0, skipped: 0 };
-    if (dispatchImmediate && created.some((e) => new Date(e.scheduledFor).getTime() <= Date.now())) {
-        dispatched = await processDueScheduledEvents({ shop, limit: 25, checkLifecycleTransitions: false });
-    }
+    const creditsLifecycle = dispatchImmediate
+        ? await emitPackageLifecycleEvent(storeConfig, purchase, 'package_credits_updated', {
+            redemption,
+            credits,
+            creditsSource: resolvedSource,
+            redemptions,
+            dedupeSuffix: `credits:${redemption.id}:booked`
+        })
+        : { dispatched: 0, sent: 0 };
 
     return {
-        scheduledCount: created.length,
-        dispatched,
+        timersDisabled: true,
+        managedBy: 'brevo',
+        scheduledCount: 0,
+        dispatched: { processed: bookedLifecycle.dispatched + creditsLifecycle.dispatched, sent: bookedLifecycle.sent + creditsLifecycle.sent, failed: 0, skipped: 0 },
         bookedLifecycle,
         creditsLifecycle
+    };
+}
+
+/**
+ * Synchronizes the store's editable automation rules, configured days, package mappings,
+ * and custom property definitions to DataCX so Brevo always reflects dashboard changes.
+ */
+async function syncAutomationConfigToDatacx(storeConfig, {
+    packages = [],
+    services = [],
+    reason = 'manual_sync',
+    isTest = false,
+    allowWhenDisabled = false
+} = {}) {
+    if (!storeConfig?.shop) return { success: false, skipped: true, reason: 'missing_shop' };
+    const rules = await listAutomationRules(storeConfig.shop);
+    const payload = buildAutomationConfigPayload({
+        storeConfig,
+        rules,
+        packages,
+        services,
+        reason,
+        isTest
+    });
+    const delivery = await sendDatacxEvent({
+        storeConfig,
+        payload,
+        isTest,
+        allowWhenDisabled
+    });
+    return {
+        success: delivery.success,
+        skippedDisabled: Boolean(delivery.skippedDisabled),
+        rulesCount: rules.length,
+        payload,
+        delivery
     };
 }
 
@@ -658,44 +746,21 @@ async function processLifecycleTransitions({ shop = null } = {}) {
 }
 
 /**
- * Main persistent scheduler entrypoint (invoked by Vercel Cron, external cron,
- * Day-0 activation, or Admin "Run Scheduler Now").
+ * Day-wise timers are intentionally disabled because Brevo handles all time-based
+ * automation using the structured rules, program schedule, live credits, and lifecycle
+ * events pushed to DataCX on purchase, confirmation, cancellation, reschedule, and config sync.
  */
-async function processDueScheduledEvents({ shop = null, nowDate = new Date(), limit = 50, checkLifecycleTransitions = true } = {}) {
-    const lifecycle = checkLifecycleTransitions
-        ? await processLifecycleTransitions({ shop })
-        : { expiredPackages: 0, completedAppointments: 0 };
-
-    const claimed = await claimDueScheduledEvents({ shop, nowDate, limit });
-    const stats = {
-        processed: claimed.length,
+async function processDueScheduledEvents() {
+    return {
+        timersDisabled: true,
+        managedBy: 'brevo',
+        message: 'Day-wise backend timers are disabled. Brevo handles automation using DataCX events and synced rule configurations.',
+        processed: 0,
         sent: 0,
         failed: 0,
         skipped: 0,
-        lifecycle,
         details: []
     };
-
-    for (const ev of claimed) {
-        try {
-            const res = await executeClaimedScheduledEvent(ev);
-            if (res.outcome === 'sent') stats.sent += 1;
-            else if (res.outcome === 'skipped') stats.skipped += 1;
-            else stats.failed += 1;
-            stats.details.push({ id: ev.id, eventName: ev.eventName, ...res });
-        } catch (err) {
-            stats.failed += 1;
-            await updateScheduledEventStatus(ev.id, {
-                status: 'failed',
-                attempts: (ev.attempts || 0) + 1,
-                lastError: err.message,
-                nextRetryAt: new Date(Date.now() + 15 * 60 * 1000).toISOString()
-            }).catch(() => {});
-            stats.details.push({ id: ev.id, eventName: ev.eventName, outcome: 'failed', error: err.message });
-        }
-    }
-
-    return stats;
 }
 
 async function retryScheduledEventNow(shop, scheduledEventId) {
@@ -1102,6 +1167,7 @@ module.exports = {
     scheduleEventsForAppointment,
     emitPackageLifecycleEvent,
     emitConsultationLifecycleEvent,
+    syncAutomationConfigToDatacx,
     handlePackageStatusChange,
     processLifecycleTransitions,
     processDueScheduledEvents,

@@ -367,6 +367,8 @@ function buildDatacxTrackPayload({
     rule = null,
     programDay = null,
     scheduledDate = null,
+    configuredRules = null,
+    programSchedule = null,
     isTest = false,
     messageId = null
 }) {
@@ -384,7 +386,16 @@ function buildDatacxTrackPayload({
         timestamp: now
     });
 
-    let properties = { ...ctx };
+    let properties = {
+        ...ctx,
+        automation_managed_by: 'brevo'
+    };
+    if (Array.isArray(configuredRules)) {
+        properties.configured_automation_rules = configuredRules;
+    }
+    if (Array.isArray(programSchedule)) {
+        properties.program_schedule = programSchedule;
+    }
     if (rule && Array.isArray(rule.propertyMappings) && rule.propertyMappings.length > 0) {
         const customProps = {};
         for (const m of rule.propertyMappings) {
@@ -678,6 +689,99 @@ async function retryDatacxDeliveryLog(storeConfig, logId) {
     });
 }
 
+/**
+ * Builds a DataCX configuration-sync payload (`package_automation_config_synced`)
+ * passing editable event names, configurable days, package-specific rules, and custom
+ * property definitions to DataCX so Brevo always stays synchronized with dashboard changes.
+ */
+function buildAutomationConfigPayload({
+    storeConfig,
+    rules = [],
+    packages = [],
+    services = [],
+    reason = 'manual_sync',
+    isTest = false,
+    messageId = null
+}) {
+    const now = new Date().toISOString();
+    const shop = storeConfig?.shop || 'default';
+    const storefrontOrigin = resolveStorefrontOrigin(storeConfig, shop);
+    const bookingPagePath = (storeConfig?.bookingPagePath || '/pages/booking-appointment').trim();
+
+    const pkgById = Object.fromEntries((packages || []).map((p) => [String(p.id), p]));
+    const svcById = Object.fromEntries((services || []).map((s) => [String(s.id), s]));
+
+    const normalizedRules = (rules || []).map((r) => ({
+        rule_id: r.id,
+        name: r.name,
+        event_name: r.eventName,
+        rule_scope: r.ruleScope || 'package',
+        enabled: Boolean(r.enabled),
+        package_id: r.packageId ? String(r.packageId) : null,
+        package_name: r.packageId ? (pkgById[String(r.packageId)]?.name || null) : 'All Packages',
+        service_id: r.serviceId ? String(r.serviceId) : null,
+        service_name: r.serviceId ? (svcById[String(r.serviceId)]?.name || null) : null,
+        trigger_reference: r.triggerReference || 'package_start_date',
+        configured_days: Array.isArray(r.dayOffsets) ? r.dayOffsets : [],
+        range_end_day: r.rangeEndDay ?? null,
+        range_mode: r.rangeMode || 'start_day',
+        send_hour: r.sendHour ?? 9,
+        responsible_team: r.responsibleTeam || '',
+        include_booking_urls: r.includeBookingUrls !== false,
+        custom_properties: Array.isArray(r.propertyMappings) ? r.propertyMappings : []
+    }));
+
+    const anonSeed = `${shop}:config_sync`;
+    const anonymousId = `sb-cfg-${crypto.createHash('sha256').update(anonSeed).digest('hex').slice(0, 24)}`;
+    const msgId = messageId || (typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `sb-dcx-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
+
+    return {
+        event: 'package_automation_config_synced',
+        type: 'track',
+        channel: 'server',
+        properties: {
+            shop,
+            storefront_domain: storefrontOrigin,
+            booking_page_path: bookingPagePath,
+            automation_managed_by: 'brevo',
+            day_wise_timers_enabled: false,
+            sync_reason: reason,
+            synced_at: now,
+            total_rules: normalizedRules.length,
+            enabled_rules: normalizedRules.filter((r) => r.enabled).length,
+            package_rules: normalizedRules.filter((r) => r.rule_scope === 'package'),
+            consultation_rules: normalizedRules.filter((r) => r.rule_scope === 'consultation'),
+            packages: (packages || []).map((p) => ({
+                package_id: String(p.id),
+                package_name: p.name,
+                duration: p.duration,
+                duration_type: p.durationType,
+                price: p._price,
+                currency: p._currency,
+                included_services: (p._includedServices || []).map((s) => ({
+                    service_id: String(s.serviceId),
+                    service_name: s.name,
+                    service_duration: s.duration ?? null,
+                    qty: s.qty
+                }))
+            })),
+            ...(isTest ? { is_test_event: true } : {})
+        },
+        context: {
+            source: 'simplybook_connector_backend',
+            shop
+        },
+        originalTimestamp: now,
+        messageId: msgId,
+        userId: `store:${shop}`,
+        anonymousId,
+        integrations: { All: true },
+        sentAt: now
+    };
+}
+
 module.exports = {
     DEFAULT_DATACX_ENDPOINT,
     AVAILABLE_DYNAMIC_FIELDS,
@@ -685,6 +789,7 @@ module.exports = {
     buildContextValues,
     buildDatacxTrackPayload,
     buildConsultationDatacxPayload,
+    buildAutomationConfigPayload,
     sendDatacxEvent,
     retryDatacxDeliveryLog
 };
